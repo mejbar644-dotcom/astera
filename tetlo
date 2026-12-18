@@ -2,7 +2,7 @@
 # ============================================================
 #  Local revision based on Netplas v4.9.1. Not an upstream release.
 #  --help for the automatic workflow. The legacy options are still available.
-#  AmneziaWG Anti-Filter Tunnel v5.0-rc4 (Iran <-> Foreign)
+#  AmneziaWG Anti-Filter Tunnel v5.0-rc3 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -100,7 +100,7 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v5.0-rc4${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v5.0-rc3${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 
@@ -2052,7 +2052,7 @@ NP_RUN=/run/netplas5
 np_engine() {
   cat <<'NETPLAS5_ENGINE'
 #!/usr/bin/env python3
-"""Netplas 5.0 RC4. The existing single-peer v4 tunnel is the control plane.
+"""Netplas 5.0 RC3. The existing single-peer v4 tunnel is the control plane.
 No remote shell, HTTP API, shared private keys or changes to the primary files.
 Linux, systemd, Python >= 3.8. No third-party Python dependencies.
 """
@@ -2068,7 +2068,7 @@ SYS = Path('/sys/class/net')
 PROC = Path('/proc')
 GLOBAL = PROC/'sys/net/core'
 CONTROL = 47751
-VERSION = '5.0-rc4'
+VERSION = '5.0-rc3'
 CHAIN = 'NP5_BAL'
 TICK = 10
 os.environ.update(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
@@ -2303,12 +2303,11 @@ def inspect(dev,live=False):
               '| desired:',st['target'],'| trial:',st['trial'],'| recent ICMP loss %:',st['loss_pct'])
         print('Auxiliary paths:',st['lanes'])
         print('Last action:',st['action'])
-        print('Running agent:',st.get('version','pre-RC2'),'| peer policy:',st.get('peer_policy','-'),'| wire revision:',st.get('peer_revision','?'),
+        print('Running agent:',st.get('version','pre-RC2'),'| peer revision:',st.get('peer_revision','?'),
               '| observing:',st.get('watching','-'),
               '| cooldown seconds:',st.get('cooldown_s','-'))
         if 'rx_queues' in st:
             show_rx(st['rx_queues'])
-            print('IRQ policy:',st.get('irq_policy','-'),'| RPS trials this layout:',st.get('profiles_tested',0))
             print('Primary UDP:',st.get('primary_udp'),'| targeted RPS:',st.get('focus') or '-')
             if st.get('hold'): print('Hold:',st['hold'])
         if st.get('shares'):
@@ -2667,7 +2666,7 @@ class Lane:
         self.health.update(self.rtt is not None)
         self.reason='healthy' if self.health.ok else 'waiting for path or UDP firewall'
 
-# RC4 compares independent ~30-second blocks against six baseline samples.
+# RC3 compares independent ~30-second blocks against six baseline samples.
 # CPU and throughput refer to the whole host and the primary NIC respectively.
 # The resulting ratios are workload proxies, not per-process CPU accounting.
 BLOCK = 3
@@ -2772,8 +2771,6 @@ def assess(b,n):
         return 'regression','Host CPU saturation at comparable traffic'
     if max(per_bit,per_packet)>1.10:
         return 'inconclusive','One normalized CPU cost rose >10%'
-    if n['loss']>b['loss'] or n['rtt']>b['rtt']+max(5,.12*b['rtt']):
-        return 'inconclusive','Latency or probe loss exceeds acceptance margin'
     if peak<=-4:
         return 'keep','Hottest CPU fell %.2f pp at comparable load'%(-peak)
     if max(per_bit,per_packet)<=.95 and peak<=1 and n['avg']<=b['avg']+1:
@@ -2793,16 +2790,11 @@ def assess_path(b,n,rows,dev,candidate,remote_delta):
             return 'inconclusive','Candidate lacks 5% of tunnel bytes or bidirectional traffic'
         reason=spread_guard(b,n)
         if reason: return 'inconclusive',reason
-        if any(r.get('aux_loss') for r in rows):
-            return 'inconclusive','Missed auxiliary probe'
-    if remote_delta is not None and remote_delta>5:
-        return 'regression','Peer peak CPU rose %.2f pp'%remote_delta
-    if vote=='keep' and b['peak']>=85 and min(n[k]/b[k] for k in ('mbps','pps'))<.95:
-        return 'unmatched','Cannot attribute relief when traffic fell more than 5%'
-    if vote=='keep' and b['peak']>=85 and n['peak']>b['peak']-4:
-        return 'inconclusive','Require 4 pp reduction on the busiest CPU'
-    if vote=='keep' and candidate and b['peak']<85 and (remote_delta is None or remote_delta>-5) and n['peak']>b['peak']-4:
-        return 'inconclusive','No verified peak reduction on either host'
+        if remote_delta is not None:
+            if remote_delta>5: return 'regression','Peer peak CPU rose %.2f pp'%remote_delta
+            if (vote=='inconclusive' and remote_delta<=-5 and n['peak']<=b['peak']+1 and
+                    max(n['avg']/b['avg']/(n[k]/b[k]) for k in ('mbps','pps'))<=1.05):
+                return 'keep','Peer peak CPU fell %.2f pp with stable local costs'%(-remote_delta)
     return vote,why
 
 def record_block(t,rows,dev,remote_delta=None,watch=False):
@@ -2818,8 +2810,6 @@ def record_block(t,rows,dev,remote_delta=None,watch=False):
             vote,why='unmatched','Target queue or IRQ changed'
         elif n['peak']>t['before']['peak']-4:
             vote,why='inconclusive','Targeted RPS needs 4 pp improvement on the busiest CPU'
-    if watch and vote=='inconclusive' and n['rtt']>t['before']['rtt']+max(5,.12*t['before']['rtt']):
-        vote,why='regression','Latency above acceptance margin during observation'
     if (watch and t.get('focus') and vote=='inconclusive' and n['peak']>=98
             and n['peak']>=t['before']['peak']-1 and n['peak']>t['confirmed_peak']+3):
         vote,why='regression','CPU saturated again after initial improvement at comparable load'
@@ -2830,7 +2820,7 @@ def record_block(t,rows,dev,remote_delta=None,watch=False):
         path_times=[r['aux_rtt'] for r in rows if r.get('aux_rtt') is not None]
         if path_times:
             n['candidate_rtt']=statistics.median(path_times)
-            if n['candidate_rtt']>t['before']['rtt']+max(5,.12*t['before']['rtt']):
+            if n['candidate_rtt']>max(1.4*t['before']['rtt'],t['before']['rtt']+12):
                 vote,why='regression','Candidate latency %.1f ms above primary baseline %.1f ms'%(
                     n['candidate_rtt'],t['before']['rtt'])
     if candidate and sum(bool(r.get('aux_loss')) for r in rows)>=2:
@@ -2876,15 +2866,13 @@ def replay(records):
         b,n=item.get('before'),item.get('after')
         if not b or not n: continue
         decision,why=assess(b,n)
-        if decision=='keep' and b['peak']>=85 and min(n[k]/b[k] for k in ('mbps','pps'))<.95:
-            decision,why='unmatched','Traffic fell more than 5%'
         if decision=='keep' and item.get('candidate'):
             guard=spread_guard(b,n)
             if guard: decision,why='inconclusive',guard
-        if decision=='keep' and (item.get('focus') or b['peak']>=85) and n['peak']>b['peak']-4:
+        if decision=='keep' and item.get('focus') and n['peak']>b['peak']-4:
             decision,why='inconclusive','Targeted RPS needs 4 pp improvement on the busiest CPU'
         print(json.dumps(dict(time=item.get('timestamp'),action=item.get('action'),
-              original=item.get('result'),rc4_block=decision,reason=why,delta=differences(b,n))))
+              original=item.get('result'),rc3_block=decision,reason=why,delta=differences(b,n))))
 
 # Queue samples are based on per-ring deltas, never IRQ counts. A NIC doing
 # continuous NAPI polling can have very few interrupts on its busiest queue.
@@ -2968,7 +2956,7 @@ def queue_summary(rows):
 def skewed(q):
     return bool(q and q['total']>=1000 and q['peak']>=max(45,100/len(q['pps'])+15))
 
-def focus_plan(nic,rows,dev=None,turn=0):
+def focus_plan(nic,rows):
     """Never broaden an administrator's RPS mask. Avoid the busy IRQ CPU."""
     q=queue_summary(rows)
     if len(rows)<6 or not skewed(q): return None
@@ -2999,26 +2987,8 @@ def focus_plan(nic,rows,dev=None,turn=0):
         if load<=min(75,busy-15) and rows[-1]['cores'][i][0]<80:
             eligible.append((load,i))
     if not eligible: return None
-    spare=[i for _,i in sorted(eligible)]
-    options=[]
-    def add(kind,p,ids,prior='0'):
-        if not ids or any(o['path']==str(p) and o['mask']==mask(ids) for o in options): return
-        options.append(dict(queue=hot,irq=irq,owner=cpu,targets=ids,mask=mask(ids),
-                            path=str(p),prior=prior,mode=kind))
-    add('NIC-pair',path,spare[:2])
-    if dev:
-        rings=queues(dev,'rx')
-        if len(rings)==1:
-            inner=rings[0]/'rps_cpus'
-            current=read(inner)
-            if (os.access(inner,os.W_OK) and re.fullmatch('[0-9a-fA-F,]+',current)
-                    and (same(str(inner),current,mask(online)) or same(str(inner),current,'0'))
-                    and len(spare)>=2):
-                add('inner-away-from-IRQ',inner,spare,current)
-    add('NIC-spare',path,spare)
-    add('NIC-single',path,spare[:1])
-    if len(spare)>2: add('NIC-alternate',path,spare[1:3])
-    return options[turn%len(options)]
+    targets=[i for _,i in sorted(eligible)[:2]]
+    return dict(queue=hot,irq=irq,owner=cpu,targets=targets,mask=mask(targets),path=str(path))
 
 def network_hold(b,recent):
     # This is an interlock for *starting* a test. It does not interpret
@@ -3034,9 +3004,6 @@ def spread_guard(before,after):
         return 'Missing comparable per-queue counters'
     if abs(n['total']/q['total']-1)>.15:
         return 'Different inbound packet rate (tolerance 15%)'
-    # Software steering can reduce CPU time without changing hardware RSS.
-    if 'peak' in before and 'peak' in after and before['peak']-after['peak']>=4:
-        return ''
     if q['peak']-n['peak']<SHARE_GAIN:
         return 'Peak RX share %.2f%% -> %.2f%%. Need a reduction of at least 4 pp'%(q['peak'],n['peak'])
     return ''
@@ -3111,7 +3078,7 @@ def proposals(nic,dev,b):
             k='feature:'+nic+':'+flag
             if setting(k)=='off':
                 yield 'enable-'+flag,{k:'on'}
-    # RC4 never changes interrupt affinity or the RSS table.
+    # RC3 never changes interrupt affinity or the RSS table.
 
 def setting(k):
     if not k.startswith('feature:'): return read(Path(k))
@@ -3155,15 +3122,13 @@ def undo_keys(paths=None):
     save(f,undo)
     require(not failed,'Rollback pending: '+str(failed))
 
-def change(batch,expect_zero=False,expected=None):
+def change(batch,expect_zero=False):
     f=RUN/'undo.json'
     previous=obj(f,{})
     require(not set(batch).intersection(previous),'Trial overlaps another decision')
     for k,v in batch.items():
         old=setting(k)
         require(old,'Setting not readable: '+k)
-        if expected is not None:
-            require(same(k,old,expected),'External mask changed before trial')
         if expect_zero:
             require(bool(re.fullmatch('0+(,0+)*',old)),'External RPS setting detected')
         previous[k]=dict(old=old,new=v)
@@ -3252,8 +3217,6 @@ class Agent:
         self.remote_selection=0
         self.port_last={}
         self.port_until={}
-        self.combo_after=0
-        self.rotation=0
         self.focus=None
         self.layout=None
         self.port=None
@@ -3373,7 +3336,6 @@ class Agent:
         self.cool=max(self.cool,self.now+60)
         self.action='New baseline | '+why
         if moved:
-            self.rotation=0
             for label in (FOCUS,'capacity-2','capacity-3','capacity-4'):
                 if label in self.tried:
                     self.tried[label]=min(self.tried[label],self.now+COOLDOWN)
@@ -3384,7 +3346,7 @@ class Agent:
         return dict(v=1,role=self.role,time=int(time.time()*1000),keys=[pair[1] for pair in self.keys],
                     want=self.target,ready=sum(1<<(x.i-1) for x in self.lanes if x.health.ok),
                     mtu=self.intent if self.iran else self.mtu,peak=int(r['peak']),avg=int(r['avg']),
-                    busy=int(bool(self.trial or self.accepted)),revision=REVISION,policy=4,selection=self.selection(),pool=self.pool,
+                    busy=int(bool(self.trial or self.accepted)),revision=REVISION,selection=self.selection(),pool=self.pool,
                     unstable=int(network_hold(r,self.recent) or any(list(self.recent)[-6:])),
                     paused=int((RUN/'drain').exists()))
     def coordinate(self):
@@ -3480,7 +3442,7 @@ class Agent:
             self.intent=self.original
             if (SYS/self.dev).exists(): set_mtu(self.dev,self.original)
             self.mtu=self.original
-        if t['changes']:
+        elif t['changes']:
             undo_keys(t['changes'])
 
     def backoff(self,t,result):
@@ -3500,13 +3462,6 @@ class Agent:
                 # are only eligible after a quiet interval and a fresh baseline.
                 delay=900 if result in ('health rollback','rollback') else ALT_DELAY
                 wait=min(wait,max(delay,min(alternatives)-self.now))
-        if t.get('focus') and result not in ('inconclusive','unmatched'):
-            self.combo_after=self.now+7200
-        if name==FOCUS and any(v['vote']=='regression' for v in t['votes']):
-            self.combo_after=self.now+3600
-        if name==FOCUS and result in ('inconclusive','unmatched') and not any(
-                v['vote']=='regression' for v in t['votes']):
-            wait=900
         self.tried[name]=self.now+wait
 
     def finish(self,result,after=None,why=None):
@@ -3548,7 +3503,7 @@ class Agent:
     def evaluate(self,r):
         t=self.trial
         name=t['name']
-        if (self.other.get('policy')!=4 or self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool or
+        if (self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool or
                 self.other.get('paused')==1 or self.primary.bad>=2 or (RUN/'drain').exists()):
             return self.finish('health rollback',why='Missing peer, repeated primary loss or drain')
         available=True
@@ -3579,18 +3534,6 @@ class Agent:
             valid=(min(traffic[2:4])>=3 and min(traffic[:2])>=.004 and not r['aux_loss'])
             t['verified']=t.get('verified',0)+1 if valid else 0
             if t['verified']>=2:
-                plan=t.pop('pending_profile',None)
-                if plan:
-                    batch={plan['path']:plan['mask']}
-                    if (irq_owners(self.nic).get(plan['queue'])!=[plan['irq'],plan['owner']]
-                            or r.get('loss') or r['drop']>5 or self.other.get('unstable')):
-                        return self.finish('interrupted',why='Network or IRQ changed before combined trial')
-                    try: change(batch,expected=plan['prior'])
-                    except (Problem,OSError) as exc:
-                        return self.finish('unsupported',why='Combined steering failed: '+str(exc))
-                    t.update(changes=batch,focus=plan)
-                    self.misses=0
-                    self.combo_after=self.now+1800
                 t['promoted']=True
                 t['ready']=self.now
                 self.distribute(True)
@@ -3627,8 +3570,8 @@ class Agent:
             r['aux_loss']=r['aux_rtt'] is None
         t['after'].append(r)
         harm=urgent(t,t['after'])
-        if (self.other.get('policy')!=4 or self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool):
-            harm='Peer unavailable during observation'
+        if t.get('focus') and (self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool):
+            harm='Peer unavailable during RPS observation'
         if name=='MTU' and self.mtu!=t['kept_mtu']:
             harm='Peer MTU agreement lost'
         if len(t['after'])%BLOCK==0:
@@ -3653,9 +3596,7 @@ class Agent:
         else:
             t['why']='No confirmed regression during observation'
         self.accepted.clear()
-        if t.get('focus'):
-            self.focus=t['focus']
-            self.tried[FOCUS]=self.now+COOLDOWN
+        if t.get('focus'): self.focus=t['focus']
         if self.iran and name in ('MTU','RPS-primary','RPS-NIC',FOCUS):
             label='capacity-'+str(self.target+1)
             if label in self.retry_capacity:
@@ -3674,14 +3615,12 @@ class Agent:
         if set(changes).intersection(obj(RUN/'undo.json',{})): return False
         if plan:
             if not self.port: return False
-            if not same(plan['path'],setting(plan['path']),plan['prior']): return False
+            if not same(plan['path'],setting(plan['path']),'0'): return False
             if irq_owners(self.nic).get(plan['queue'])!=[plan['irq'],plan['owner']]: return False
             self.misses=0
         self.begin(label,b,changes)
-        if plan:
-            self.trial['focus']=plan
-            self.rotation+=1
-        try: change(changes,expected=plan['prior'] if plan else None)
+        if plan: self.trial['focus']=plan
+        try: change(changes,expect_zero=bool(plan))
         except (Problem,OSError) as exc:
             self.finish('unsupported',why='Setting not applied: '+str(exc))
         return True
@@ -3695,8 +3634,8 @@ class Agent:
         if not self.other or not self.primary.ok:
             self.hold='Waiting for paired healthy primary'
             return
-        if self.other.get('policy')!=4 or self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool:
-            self.hold='Waiting for RC4 peer with matching port pool'
+        if self.other.get('revision')!=REVISION or self.other.get('pool')!=self.pool:
+            self.hold='Waiting for RC3 peer with matching port pool'
             return
         if self.other['paused'] or self.other['busy'] or self.now<self.cool: return
         if self.other.get('unstable'):
@@ -3727,7 +3666,7 @@ class Agent:
         if self.iran and slot>=180: return
         if not hot and not (self.iran and peer_hot): return
         if hot and not self.focus and self.now>=self.tried.get(FOCUS,0):
-            plan=focus_plan(self.nic,recent,self.dev,self.rotation)
+            plan=focus_plan(self.nic,recent)
             if plan and self.test_change(FOCUS,{plan['path']:plan['mask']},b,plan): return
         # After targeted steering, verify MTU then other low-impact changes. Reserve capacity
         # tests for persistent pressure after cheaper changes have settled.
@@ -3749,17 +3688,8 @@ class Agent:
             label='capacity-'+str(self.target+1)
             if (self.now>=self.tried.get(label,0) and len(self.active)==self.target
                     and self.choose_port(recent)):
-                # Combine a new lane with a fresh queue profile only after a
-                # stand-alone trial. Both are a single reversible transaction.
-                combo=None
-                if hot and not self.focus and self.rotation and self.port and self.now>=self.combo_after:
-                    combo=focus_plan(self.nic,recent,None,self.rotation)
-                    if combo and (combo['path'] in obj(RUN/'undo.json',{}) or
-                            irq_owners(self.nic).get(combo['queue'])!=[combo['irq'],combo['owner']]):
-                        combo=None
                 self.begin(label,b)
                 self.target+=1
-                if combo: self.trial['pending_profile']=combo
                 return
         if hot:
             for label,changes in proposals(self.nic,self.dev,b):
@@ -3809,10 +3739,9 @@ class Agent:
             self.distribute()
             self.decide(r)
         latest=self.trial or (self.accepted[-1] if self.accepted else None)
-        state=dict(dev=self.dev,version=VERSION,peer_policy=self.other.get('policy'),peer_revision=self.other.get('revision',1) if self.other else None,
+        state=dict(dev=self.dev,version=VERSION,peer_revision=self.other.get('revision',1) if self.other else None,
                    watching=self.accepted[-1]['name'] if self.accepted else '-',
                    rx_queues=queue_summary([r]),primary_udp=self.port,hold=self.hold,
-                   profiles_tested=self.rotation,irq_policy='follow effective affinity',
                    focus=(latest or {}).get('focus') or self.focus,
                    shares=split_traffic([r],self.dev),last_votes=latest['votes'][-2:] if latest else [],
                    costs=costs(r),cooldown_s=max(0,int(self.cool-self.now)),
@@ -4005,12 +3934,6 @@ def selftest():
     ok('no credit for lost measurements',bool(spread_guard(oldq,{})))
     ok('no credit at much lower RX rate',bool(spread_guard(oldq,dict(queues=dict(base_rx,total=500,peak=60)))))
     ok('measurable reduction in peak share',not spread_guard(oldq,dict(queues=dict(base_rx,peak=70))))
-    hotcpu=dict(start,peak=100,queues=base_rx)
-    relief=dict(hotcpu,peak=89)
-    ok('CPU relief overrides unchanged RX split',not spread_guard(hotcpu,relief))
-    ok('lost speed cannot validate peak gain',assess_path(hotcpu,dict(relief,mbps=790),[], 'awg0',None,0)[0]=='unmatched')
-    ok('no credit for costly delay',assess_path(hotcpu,dict(relief,rtt=hotcpu['rtt']*1.3+6),[], 'awg0',None,0)[0]!='keep')
-    ok('peer CPU regression veto',assess_path(hotcpu,relief,[], 'awg0',None,8)[0]=='regression')
     newmsg=dict(a,revision=3,unstable=0,paused=0,selection=2,want=2,pool='1234567812345678')
     def received(**extra):
         return decode(secret,encode(secret,dict(newmsg,**extra)),'foreign',0,100002)
@@ -4034,7 +3957,7 @@ def safe_upgrade(dev,expected=None):
     st=obj(f,{})
     require(st.get('dev')==dev and 0<=time.time()-f.stat().st_mtime<35,
             'No current status sample for the requested service')
-    require(st.get('version') in ('5.0-rc3','5.0-rc4'),'Need a running stock RC3 or RC4 agent')
+    require(st.get('version') in ('5.0-rc2','5.0-rc3'),'Need a running stock RC2 or RC3 agent')
     require(not expected or st.get('version')==expected,'Unexpected running agent version')
     require(st.get('trial')=='-' and st.get('watching','-')=='-',
             'Wait for the trial or observation to finish')
@@ -4183,21 +4106,21 @@ np_install() (
   die "No first sample. Automatic service stopped. Check journalctl -u netplas5 -n 30."
 )
 
-# RC3 and RC4 share the same service contract. Only replace a known build.
+# RC2 and RC3 share the same service contract. Only replace a known build.
 # Keep the original program for local startup recovery. Never touch awg0.conf.
 np_upgrade() (
   set -e
   local stage dev had_drain=2 stopped=0 success=0
-  local rid=3 next=4 oldsum="c7289488e2602583ffff710741d561ae72569e93a320368907e50309cccdd5ef" newsum="da1ade32713de38053a6bd50f3a3ba06ff9efc5e5cdcc54a5175e89315dad6ae"
+  local rid=2 next=3 oldsum="54def0cc6cca99546d7fe9b2f9c93dfa0922f8ef09670afe1392ee0565480a75" newsum="c7289488e2602583ffff710741d561ae72569e93a320368907e50309cccdd5ef"
   if [[ "${2:-}" == rollback ]]; then
-    rid=4
-    next=3
-    oldsum="da1ade32713de38053a6bd50f3a3ba06ff9efc5e5cdcc54a5175e89315dad6ae"
-    newsum="c7289488e2602583ffff710741d561ae72569e93a320368907e50309cccdd5ef"
+    rid=3
+    next=2
+    oldsum="c7289488e2602583ffff710741d561ae72569e93a320368907e50309cccdd5ef"
+    newsum="54def0cc6cca99546d7fe9b2f9c93dfa0922f8ef09670afe1392ee0565480a75"
   fi
   local backup="$NP_ROOT/engine.rc$rid.prev"
   [[ -f "$NP_STORE/managed" && -s "$NP_ROOT/engine.py" && -s "$NP_UNIT" && -s "$NP_STORE/primary" ]] ||
-    die "No managed RC3 installation. For a fresh agent use --auto."
+    die "No managed RC2 installation. For a fresh agent use --auto."
   exec 8>/run/netplas5-install.lock
   flock -n 8 || die "Another install or restore is running."
   dev=$(cat "$NP_STORE/primary")
@@ -4216,7 +4139,7 @@ np_upgrade() (
         if install -m 600 "$backup" "$stage/revert.py" &&
            mv -f "$stage/revert.py" "$NP_ROOT/engine.py" &&
            systemctl start netplas5.service; then
-          # RC3 clears its drain marker at startup. Wait until after cleanup.
+          # RC2 clears its drain marker at startup. Wait until after cleanup.
           local ready=0
           for _ in {1..25}; do
             if systemctl is-active --quiet netplas5.service &&
@@ -4259,11 +4182,11 @@ np_upgrade() (
     exit 0
   fi
   [[ "$actual" == "$oldsum" ]] || die "Unknown or modified RC$rid engine. No automatic replacement."
-  if (( next == 4 )); then
+  if (( next == 3 )); then
     np_engine > "$stage/engine.py"
   else
-    [[ -s "$NP_ROOT/engine.rc3.prev" ]] || die "No saved RC3 engine found."
-    install -m 600 "$NP_ROOT/engine.rc3.prev" "$stage/engine.py"
+    [[ -s "$NP_ROOT/engine.rc2.prev" ]] || die "No saved RC2 engine found."
+    install -m 600 "$NP_ROOT/engine.rc2.prev" "$stage/engine.py"
   fi
   [[ $(sha256sum "$stage/engine.py" | cut -d' ' -f1) == "$newsum" ]] ||
     die "Replacement checksum mismatch. Existing service unchanged."
@@ -4286,8 +4209,8 @@ np_upgrade() (
     grep -Fq '"action": "Draining; primary only"' "$NP_RUN/status.json" ||
     die "No fresh primary-only sample. Old service left in place."
   np_python safe-upgrade "$dev" "5.0-rc$rid"
-  install -m 600 "$NP_ROOT/engine.py" "$stage/engine.rc3.prev"
-  mv -f "$stage/engine.rc3.prev" "$backup"
+  install -m 600 "$NP_ROOT/engine.py" "$stage/engine.rc2.prev"
+  mv -f "$stage/engine.rc2.prev" "$backup"
   stopped=1
   systemctl stop netplas5.service
   [[ ! -e "$NP_RUN/status.json" && ! -e "$NP_RUN/balance.json" && ! -e "$NP_RUN/mtu.json" &&
@@ -4298,7 +4221,7 @@ np_upgrade() (
     if systemctl is-active --quiet netplas5.service &&
        grep -Fq '"version": "5.0-rc'"$next"'"' "$NP_RUN/status.json" 2>/dev/null; then
       success=1
-      ok "RC$next started. Primary and history retained. Confirm the running agent version on both hosts."
+      ok "RC$next started. Primary and history retained. Confirm peer revision $next on both hosts."
       exit 0
     fi
     sleep 1
@@ -4322,7 +4245,7 @@ np_restore() (
 
 np_help() {
   cat <<'HELP'
-Netplas 5.0-rc4 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu retained
+Netplas 5.0-rc3 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu retained
   --self-test           Local tests, no root or network needed
   --check [awg0]        Read-only preflight of an existing primary
   --auto [awg0]         Start automatic mode once on each host (foreign first)
@@ -4331,8 +4254,8 @@ Netplas 5.0-rc4 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu ret
   --queues [awg0]       Read-only 10-second RX queue / IRQ report
   --history             Last 80 local decisions with reasons and normalized CPU costs
   --replay              Read-only evaluation of past measurement pairs
-  --upgrade [awg0]      From stock RC3 only. Drain Iran, upgrade foreign then Iran
-  --rollback [awg0]     Restore saved stock RC3 engine. Same drain and host order
+  --upgrade [awg0]      From stock RC2 only. Drain Iran, upgrade foreign then Iran
+  --rollback [awg0]     Restore saved stock RC2 engine. Same drain and host order
   --drain               Stop new auxiliary assignments on Iran, keep links up
   --resume              Resume automatic management after a drain
   --restore             Stop auto and revert its live settings on this host
