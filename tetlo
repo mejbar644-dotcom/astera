@@ -2,7 +2,7 @@
 # ============================================================
 #  Local revision based on Netplas v4.9.1. Not an upstream release.
 #  --help for the automatic workflow. The legacy options are still available.
-#  AmneziaWG Anti-Filter Tunnel v5.0-rc1 (Iran <-> Foreign)
+#  AmneziaWG Anti-Filter Tunnel v5.0-rc2 (Iran <-> Foreign)
 #  - Auto-detect SSH port on the Iran server (never lock yourself out)
 #  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
 #  - S3/S4 only written when the installed amneziawg supports them
@@ -100,7 +100,7 @@ NETPLAS_ART
   for i in "${!art[@]}"; do
     printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
   done
-  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v5.0-rc1${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v5.0-rc2${RESET}   ${GRAY}GitHub: Netplas${RESET}"
 }
 
 
@@ -2042,6 +2042,7 @@ build_menu() {
 }
 
 # ============================ MENU ============================
+
 # ---------- automatic management, separate from manual option 14 ----------
 NP_STORE=/var/lib/netplas5
 NP_ROOT=/usr/local/lib/netplas5
@@ -2050,7 +2051,7 @@ NP_RUN=/run/netplas5
 np_engine() {
   cat <<'NETPLAS5_ENGINE'
 #!/usr/bin/env python3
-"""Netplas 5.0 RC. The existing single-peer v4 tunnel is the control plane.
+"""Netplas 5.0 RC2. The existing single-peer v4 tunnel is the control plane.
 No remote shell, HTTP API, shared private keys or changes to the primary files.
 Linux, systemd, Python >= 3.8. No third-party Python dependencies.
 """
@@ -2066,7 +2067,7 @@ SYS = Path('/sys/class/net')
 PROC = Path('/proc')
 GLOBAL = PROC/'sys/net/core'
 CONTROL = 47751
-VERSION = '5.0-rc1'
+VERSION = '5.0-rc2'
 CHAIN = 'NP5_BAL'
 TICK = 10
 os.environ.update(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
@@ -2258,7 +2259,9 @@ def sample(prev,cur,nic,dev,rtt):
             rates[name]=[round(x*f/elapsed,3) for x,f in zip(row,(8e-6,8e-6,1,1,1,1))]
     a=rates[nic]
     drops,sq=delta(cur[3],prev[3])
-    return dict(cores=per,rates=rates,peak=max(x[0] for x in per.values()),
+    valid=(5<=elapsed<=25 and cur[1].keys()==prev[1].keys() and
+           all(a>=b for a,b in zip(cur[2][nic],prev[2][nic])))
+    return dict(cores=per,rates=rates,valid=valid,peak=max(x[0] for x in per.values()),
                 avg=round(statistics.mean(x[0] for x in per.values()),2),
                 soft=max(x[2] for x in per.values()),steal=max(x[3] for x in per.values()),
                 mbps=round(a[0]+a[1],2),pps=int(a[2]+a[3]),drop=round(a[4]+drops/elapsed,3),
@@ -2299,6 +2302,16 @@ def inspect(dev,live=False):
               '| desired:',st['target'],'| trial:',st['trial'],'| recent ICMP loss %:',st['loss_pct'])
         print('Auxiliary paths:',st['lanes'])
         print('Last action:',st['action'])
+        print('Running agent:',st.get('version','pre-RC2'),'| peer revision:',st.get('peer_revision','?'),
+              '| observing:',st.get('watching','-'),
+              '| cooldown seconds:',st.get('cooldown_s','-'))
+        if st.get('shares'):
+            print('Observed shares of tunnel traffic (including old flows):')
+            for n,x in st['shares'].items():
+                print(' ',n,'%.2f%% bytes | %.2f%% packets'%(x['mbps_pct'],x['pps_pct']))
+            print('NIC cost:',st.get('costs'))
+            if st.get('last_votes'): print('Recent blocks:',st['last_votes'])
+            if st.get('retry_s'): print('Retry delay in seconds:',st['retry_s'])
         report(st['sample'])
     if live or not st or st.get('dev')!=dev:
         start=snapshot()
@@ -2641,33 +2654,192 @@ class Lane:
         self.health.update(self.rtt is not None)
         self.reason='healthy' if self.health.ok else 'waiting for path or UDP firewall'
 
-# Compare short windows with similar packet rates. Only one experiment runs at
-# a time. Persistent decisions are re-tested after reboot against the new NIC.
+# RC2 compares independent ~30-second blocks against six baseline samples.
+# CPU and throughput refer to the whole host and the primary NIC respectively.
+# The resulting ratios are workload proxies, not per-process CPU accounting.
+BLOCK = 3
+SETTLE = 20
+WATCH = 180
+TRIAL_LIMIT = 200
+LOAD_TOL = .10
+COOLDOWN = 300
+RETRY = 3600
+SIGNIFICANT_SHARE = 5.0
+
+def split_traffic(rows,dev):
+    """Sum ingress and egress inside tunnels only. Include draining paths."""
+    names=[dev]+[f'np5p{x}' for x in range(1,4)]
+    totals={}
+    for name in names:
+        values=[r['rates'].get(name,[0]*6) for r in rows]
+        if not any(name in r['rates'] for r in rows): continue
+        rx,tx,rp,tp=[statistics.mean(v[i] for v in values) for i in range(4)]
+        totals[name]=dict(mbps=rx+tx,pps=rp+tp,rx=rx,tx=tx)
+    for k in ('mbps','pps'):
+        total=sum(v[k] for v in totals.values())
+        for v in totals.values():
+            v[k+'_pct']=round(100*v[k]/total,2) if total else 0
+            v[k]=round(v[k],3)
+    for v in totals.values():
+        for k in ('rx','tx'): v[k]=round(v[k],3)
+    return totals
+
+def enough_traffic(rows,dev,name):
+    totals=split_traffic(rows,dev)
+    x=totals.get(name)
+    return bool(totals.get(dev) and x and x['mbps_pct']>=SIGNIFICANT_SHARE
+                and x['mbps']>=.1 and min(x['rx'],x['tx'])>=.004)
+
+def costs(b):
+    def ratio(k,units):
+        return round(units*b['avg']/b[k],5) if b[k]>0 else None
+    return {'cpu_pct_per_100mbps':ratio('mbps',100),
+            'cpu_pct_per_10kpps':ratio('pps',10000)}
+
 def summarize(rows):
     out={k:round(statistics.mean(r[k] for r in rows),3)
          for k in ('peak','avg','soft','steal','mbps','pps','drop','netdrop','squeeze','loss')}
     times=[x['rtt'] for x in rows if x['rtt'] is not None]
     out['rtt']=statistics.median(times) if times else 9999
+    out['valid']=all(r.get('valid',True) for r in rows)
+    out.update(costs(out))
     return out
 
 def pressure(b):
-    return b['pps']>=2500 and b['steal']<8 and (
+    return b.get('valid',True) and b['pps']>=2500 and b['steal']<8 and (
         (b['peak']>=90 and b['peak']-b['avg']>=10) or b['soft']>=80 or
         (b['peak']>=93 and b['avg']>=80) or (b['peak']>=80 and b['squeeze']>5))
 
+def differences(b,n):
+    changes={k+'_pp':round(n[k]-b[k],3) for k in ('peak','avg','soft')}
+    old,new=costs(b),costs(n)
+    for key,prev,value in [('mbps',b['mbps'],n['mbps']),('pps',b['pps'],n['pps']),
+                           ('cpu_per_mbps',old['cpu_pct_per_100mbps'],new['cpu_pct_per_100mbps']),
+                           ('cpu_per_pps',old['cpu_pct_per_10kpps'],new['cpu_pct_per_10kpps'])]:
+        changes[key+'_delta_pct']=round(100*(value/prev-1),2) if prev and value is not None else None
+    return changes
+
+def network_problem(b,n):
+    # Evaluate observable harm even if traffic fell outside the matching window.
+    if n['loss']>b['loss']+.15:
+        return 'ICMP loss %.1f%% -> %.1f%%'%(b['loss']*100,n['loss']*100)
+    for key,floor in [('drop',5),('netdrop',3),('squeeze',10)]:
+        if n[key]>max(floor,b[key]*2+2):
+            return '%s/s %.2f -> %.2f'%(key,b[key],n[key])
+    if n['rtt']>max(b['rtt']*1.4,b['rtt']+12):
+        return 'RTT %.1f -> %.1f ms'%(b['rtt'],n['rtt'])
+    return ''
+
+def assess(b,n):
+    problem=network_problem(b,n)
+    if problem: return 'regression',problem
+    if not b.get('valid',True) or not n.get('valid',True):
+        return 'unmatched','Counter reset or invalid sampling interval'
+    if min(b['avg'],b['mbps'],n['mbps'],b['pps'],n['pps'])<=0:
+        return 'unmatched','Insufficient traffic or CPU baseline'
+    if max(b['steal'],n['steal'])>=8 or abs(b['steal']-n['steal'])>3:
+        return 'unmatched','Hypervisor steal time changed'
+    traffic=n['mbps']/b['mbps']
+    packets=n['pps']/b['pps']
+    if not all(1-LOAD_TOL<=v<=1+LOAD_TOL for v in (traffic,packets)):
+        return 'unmatched','Different NIC load (Mbps %+.2f%%, PPS %+.2f%%; tolerance 10%%)'%(
+            100*(traffic-1),100*(packets-1))
+    # Comparing both denominators avoids crediting an increase in frame size
+    # or throughput alone. Use raw ratios here, rounded values only in logs.
+    cpu=n['avg']/b['avg']
+    per_bit,per_packet=cpu/traffic,cpu/packets
+    peak=n['peak']-b['peak']
+    if peak>4:
+        return 'regression','Hottest CPU rose %.2f pp at comparable load'%peak
+    if min(per_bit,per_packet)>1.10 and n['avg']>b['avg']+2:
+        return 'regression','CPU per Mbps and per PPS both rose >10%% (%.1f%%, %.1f%%)'%(
+            (per_bit-1)*100,(per_packet-1)*100)
+    if n['avg']>=94 and n['avg']>b['avg']+3:
+        return 'regression','Host CPU saturation at comparable traffic'
+    if max(per_bit,per_packet)>1.10:
+        return 'inconclusive','One normalized CPU cost rose >10%'
+    if peak<=-4:
+        return 'keep','Hottest CPU fell %.2f pp at comparable load'%(-peak)
+    if max(per_bit,per_packet)<=.95 and peak<=1 and n['avg']<=b['avg']+1:
+        return 'keep','CPU per Mbps and per PPS both fell by at least 5%'
+    if b['squeeze']>5 and n['squeeze']<b['squeeze']*.5 and peak<=1:
+        return 'keep','Softnet squeeze rate more than halved'
+    return 'inconclusive','No clear reduction in peak CPU, normalized cost or squeeze'
+
 def judgement(b,n):
-    if (n['loss']>b['loss']+.15 or n['drop']>max(5,b['drop']*2+2) or
-        n['rtt']>max(b['rtt']*1.4,b['rtt']+12) or n['squeeze']>max(10,b['squeeze']*2+5)):
-        return 'regression'
-    if not (.78 <= n['pps']/max(1,b['pps']) <= 1.22 and .78 <= n['mbps']/max(1,b['mbps']) <= 1.22):
-        return 'unmatched'
-    if (n['avg']>b['avg']+4 or n['peak']>b['peak']+4 or
-        (n['mbps']<b['mbps']*.87 and n['pps']>=b['pps']*.96)):
-        return 'regression'
-    if (n['peak']<=b['peak']-4 or n['avg']<=b['avg']-3 or
-            (b['squeeze']>5 and n['squeeze']<b['squeeze']*.5)):
-        return 'keep'
-    return 'inconclusive'
+    return assess(b,n)[0]
+
+def assess_path(b,n,rows,dev,candidate,remote_delta):
+    vote,why=assess(b,n)
+    if vote in ('regression','unmatched'): return vote,why
+    if candidate:
+        if not enough_traffic(rows,dev,candidate):
+            return 'inconclusive','Candidate lacks 5% of tunnel bytes or bidirectional traffic'
+        if remote_delta is not None:
+            if remote_delta>5: return 'regression','Peer peak CPU rose %.2f pp'%remote_delta
+            if (vote=='inconclusive' and remote_delta<=-5 and n['peak']<=b['peak']+1 and
+                    max(n['avg']/b['avg']/(n[k]/b[k]) for k in ('mbps','pps'))<=1.05):
+                return 'keep','Peer peak CPU fell %.2f pp with stable local costs'%(-remote_delta)
+    return vote,why
+
+def record_block(t,rows,dev,remote_delta=None,watch=False):
+    """Consume exactly one fresh block. No rolling-window double counting."""
+    require(len(rows)==BLOCK,'Incomplete trial block')
+    n=summarize(rows)
+    candidate=t.get('candidate')
+    vote,why=assess_path(t['before'],n,rows,dev,candidate,remote_delta)
+    if watch and candidate and n['loss'] and not any(r.get('aux_loss') for r in rows):
+        # Losing the primary should preserve the last working fallback.
+        vote,why='unmatched','Primary ICMP loss: keep approved backup available'
+    if candidate:
+        path_times=[r['aux_rtt'] for r in rows if r.get('aux_rtt') is not None]
+        if path_times:
+            n['candidate_rtt']=statistics.median(path_times)
+            if n['candidate_rtt']>max(1.4*t['before']['rtt'],t['before']['rtt']+12):
+                vote,why='regression','Candidate latency %.1f ms above primary baseline %.1f ms'%(
+                    n['candidate_rtt'],t['before']['rtt'])
+    if candidate and sum(bool(r.get('aux_loss')) for r in rows)>=2:
+        vote,why='regression','Candidate ICMP loss in at least two samples'
+    t['votes'].append(dict(vote=vote,reason=why))
+    t['votes']=t['votes'][-8:]
+    t['why']=why
+    t['measured']=n
+    t['split']=split_traffic(rows,dev)
+    t['remote_delta']=round(remote_delta,2) if remote_delta is not None else None
+    if vote=='unmatched' and watch: t['skipped']=why
+    if len(t['votes'])>=2 and t['votes'][-2]['vote']==vote:
+        if vote=='regression': return 'regression'
+        if vote=='keep' and not watch: return 'keep'
+    return 'pending'
+
+def urgent(t,rows):
+    """Protect the link while CPU decisions await two complete blocks."""
+    if len(rows)<2: return ''
+    pair=list(rows)[-2:]
+    if t.get('candidate') and all(x.get('aux_loss') for x in pair):
+        return 'Candidate missed two consecutive ICMP probes'
+    if t.get('candidate') and any(x['loss'] for x in pair): return ''
+    if t.get('candidate') and all(x.get('aux_rtt') is not None and
+        x['aux_rtt']>max(2*t['before']['rtt'],t['before']['rtt']+60) for x in pair):
+        return 'Severe candidate latency in two consecutive samples'
+    if all(x['loss'] for x in pair):
+        return 'Primary missed two consecutive ICMP probes'
+    b=t['before']
+    if all(x['rtt'] is not None and x['rtt']>max(b['rtt']*2,b['rtt']+60) for x in pair):
+        return 'Severe RTT increase in two consecutive samples'
+    if all(x['drop']>max(25,b['drop']*5) or x['netdrop']>max(10,b['netdrop']*5) for x in pair):
+        return 'Severe drops in two consecutive samples'
+    return ''
+
+def replay(records):
+    print('Offline preview of each recorded block. No system settings are changed.')
+    print('Historical averages cannot reconstruct sustained votes or tunnel shares.')
+    for item in records:
+        b,n=item.get('before'),item.get('after')
+        if not b or not n: continue
+        decision,why=assess(b,n)
+        print(json.dumps(dict(time=item.get('timestamp'),action=item.get('action'),
+              original=item.get('result'),rc2_block=decision,reason=why,delta=differences(b,n))))
 
 def proposals(nic,dev,b):
     ids=cpus()
@@ -2821,12 +2993,17 @@ def cleanup():
         (RUN/name).unlink(missing_ok=True)
 
 def audit(action,trial,result,after=None):
-    info=dict(timestamp=time.strftime('%FT%T%z'),action=action,result=result)
+    info=dict(timestamp=time.strftime('%FT%T%z'),version=VERSION,action=action,result=result)
     if trial:
-        info.update(before=trial['before'],after=after)
+        b=trial['before']
+        info.update(before=b,after=after,reason=trial['why'],blocks=trial['votes'],
+                    paths_before=trial['initial_split'],paths_after=trial.get('split',{}))
+        if after: info['delta']=differences(b,after)
+        if trial.get('remote_delta') is not None: info['peer_peak_change_pp']=trial['remote_delta']
     log(json.dumps(info,sort_keys=True))
     file=STORE/'history.json'
-    save(file,(obj(file,[])+[info])[-40:])
+    save(file,(obj(file,[])+[info])[-80:])
+
 
 class Agent:
     def __init__(self,dev):
@@ -2850,6 +3027,7 @@ class Agent:
         self.active=[dev]
         self.trial=None
         self.tried={}
+        self.retry_capacity={}
         self.cool=0
         self.quiet=0
         self.now=time.monotonic()
@@ -2872,7 +3050,8 @@ class Agent:
         return dict(v=1,role=self.role,time=int(time.time()*1000),keys=[pair[1] for pair in self.keys],
                     want=self.target,ready=sum(1<<(x.i-1) for x in self.lanes if x.health.ok),
                     mtu=self.intent if self.iran else self.mtu,peak=int(r['peak']),avg=int(r['avg']),
-                    busy=int(bool(self.trial)))
+                    busy=int(bool(self.trial or self.accepted)),revision=2,
+                    paused=int((RUN/'drain').exists()))
     def coordinate(self):
         peer=self.other
         if peer and peer['time']!=self.stamp:
@@ -2911,7 +3090,8 @@ class Agent:
         # A primary outage may interrupt heartbeats. Keep locally verified paths.
         if not self.other and self.primary.ok and self.now-self.channel.seen>60:
             allowed=[]
-        paths=[x for x in allowed if x.i<self.target]
+        candidate=self.trial.get('candidate') if self.trial else None
+        paths=[x for x in allowed if x.i<self.target and (x.approved or x.dev==candidate)]
         if not self.primary.ok:
             paths=[x for x in paths if x.approved] or [x for x in allowed if x.approved][:1]
         # Assign approximately one new tracked connection in twenty to the
@@ -2940,10 +3120,14 @@ class Agent:
             self.last_sync=self.now
     def begin(self,name,b,changes=None):
         self.trial=dict(name=name,start=self.now,before=b,changes=changes or {},target=self.target,
-                        after=[],remote=list(self.remote_peak),ready=None)
-        self.tried[name]=self.now+3600
+                        after=[],remote=list(self.remote_peak),ready=None,votes=[],why='Waiting for samples',
+                        initial_split=split_traffic(list(self.rows)[-6:],self.dev))
+        if name.startswith('capacity'):
+            self.trial['candidate']=self.lanes[self.target-1].dev
+        self.tried[name]=self.now+RETRY
         self.action='Testing '+name
         log(self.action)
+
     def rollback(self,t):
         if t['name'].startswith('capacity'):
             self.lanes[t['target']-1].approved=False
@@ -2955,88 +3139,174 @@ class Agent:
             self.mtu=self.original
         elif t['changes']:
             undo_keys(t['changes'])
-    def finish(self,result,after=None):
-        t=self.trial
-        if result!='keep': self.rollback(t)
+
+    def backoff(self,t,result):
+        name=t['name']
+        if result in ('inconclusive','unmatched'):
+            wait=RETRY
+            if t.get('candidate'): self.retry_capacity[name]=self.now
         else:
-            if t['name'].startswith('capacity'):
+            wait=2*RETRY
+            if t.get('candidate'): self.retry_capacity.pop(name,None)
+        self.tried[name]=self.now+wait
+
+    def finish(self,result,after=None,why=None):
+        t=self.trial
+        if why: t['why']=why
+        if result!='keep':
+            self.rollback(t)
+            self.backoff(t,result)
+        else:
+            if t.get('candidate'):
                 self.lanes[t['target']-1].approved=True
-            t['until']=self.now+180
-            self.accepted.append(t)
-        self.action=t['name']+' '+result
-        audit(t['name'],t,result,after)
+                self.retry_capacity.pop(t['name'],None)
+            t['until']=self.now+WATCH
+            t['kept_mtu']=self.mtu
+            self.accepted=[t]
+        self.action=t['name']+' '+result+' | '+t['why']
+        audit(t['name'],t,result,after if after is not None else t.get('measured'))
+        if result=='keep':
+            # Trial measurements are never reused in the observation phase.
+            t.update(votes=[],after=[],why='Monitoring accepted change',measured=None,split={})
         self.trial=None
-        self.cool=self.now+120
+        self.cool=self.now+(WATCH if result=='keep' else 120)
         self.rows.clear()
+
+    def vote(self,t,watch):
+        window=t['after'][-BLOCK:]
+        remote=None
+        if len(t['remote'])>=4 and len(self.remote_peak)>=BLOCK:
+            remote=(statistics.mean(x[0] for x in list(self.remote_peak)[-BLOCK:])-
+                    statistics.mean(x[0] for x in t['remote']))
+        result=record_block(t,window,self.dev,remote,watch)
+        self.action='%s %s | %s'%(t['name'],'watch' if watch else 'trial',t['why'])
+        return result
+
     def evaluate(self,r):
         t=self.trial
         name=t['name']
-        if not self.other or self.primary.bad>=2 or (RUN/'drain').exists():
-            return self.finish('health rollback')
+        if self.other.get('revision')!=2 or self.other.get('paused')==1 or self.primary.bad>=2 or (RUN/'drain').exists():
+            return self.finish('health rollback',why='Missing peer, repeated primary loss or drain')
         available=True
-        if name.startswith('capacity'):
-            available=len(self.active)==self.target and self.primary.ok
+        if t.get('candidate'):
+            lane=self.lanes[t['target']-1]
+            available=(len(self.active)==self.target and self.primary.ok and lane.dev in self.active)
+            r['aux_loss']=lane.rtt is None
+            r['aux_rtt']=lane.rtt
         if name=='MTU':
             available=self.mtu==self.intent and self.intent!=self.original and self.other['mtu']==self.intent
             if available and ping(self.dev,self.peer,self.mtu) is None:
-                return self.finish('MTU probe failed')
+                return self.finish('MTU probe failed',why='Full size probe failed after MTU change')
         if not available:
-            if t['ready'] is not None or self.now-t['start']>=120: self.finish('path not ready')
+            if t['ready'] is not None or self.now-t['start']>=120:
+                self.finish('path not ready',why='Path lost or peer readiness timed out')
             return
         if t['ready'] is None:
             t['ready']=self.now
             return
-        if name.startswith('capacity') and not t.get('promoted'):
-            lane=self.lanes[t['target']-1]
+        t.setdefault('health',collections.deque(maxlen=2)).append(r)
+        harm=urgent(t,t['health'])
+        if harm:
+            return self.finish('health rollback',summarize(t['health']),harm)
+        if t.get('candidate') and not t.get('promoted'):
             traffic=r['rates'].get(lane.dev,[0]*6)
             # Pings and keepalives alone cannot count as two-way application data.
-            if min(traffic[2:4])>=3 and min(traffic[:2])>=.004:
-                t['verified']=t.get('verified',0)+1
-            if t.get('verified',0)>=2:
+            valid=(min(traffic[2:4])>=3 and min(traffic[:2])>=.004 and not r['aux_loss'])
+            t['verified']=t.get('verified',0)+1 if valid else 0
+            if t['verified']>=2:
                 t['promoted']=True
                 t['ready']=self.now
                 self.distribute(True)
                 self.action='Two-way sample verified; testing full split'
             elif self.now-t['ready']>=90:
-                self.finish('no bidirectional application traffic')
+                self.finish('no bidirectional application traffic',why='No two consecutive two-way samples in 90s')
             return
-        if self.now-t['ready']<20: return
+        if self.now-t['ready']<SETTLE: return
         t['after'].append(r)
-        if len(t['after'])<3: return
-        after=summarize(t['after'][-6:])
-        decision=judgement(t['before'],after)
-        if decision=='regression': return self.finish(decision,after)
-        if len(t['after'])<6: return
-        if decision=='unmatched' and self.now-t['ready']<150: return
-        if name.startswith('capacity'):
-            # No credit for a lane that only carries keepalives / probes.
-            name2=self.lanes[self.target-2].dev
-            used=statistics.mean(sum(x['rates'].get(name2,[0,0])[:2]) for x in t['after'][-6:])
-            if used<max(0.1,after['mbps']*.01): decision='no meaningful traffic on new lane'
-            elif decision in ('keep','inconclusive') and t['remote'] and self.remote_peak:
-                p=statistics.mean(x[0] for x in self.remote_peak)-statistics.mean(x[0] for x in t['remote'])
-                if p>5: decision='peer regression'
-                elif p<=-5: decision='keep'
-        self.finish(decision,after)
+        if len(t['after'])%BLOCK==0:
+            decision=self.vote(t,False)
+            if decision in ('regression','keep'):
+                rows=t['after'][-2*BLOCK:]
+                both=summarize(rows)
+                t['split']=split_traffic(rows,self.dev)
+                # Recheck the pooled block before committing, including CPU limits.
+                if decision=='keep':
+                    pooled,reason=assess_path(t['before'],both,rows,self.dev,t.get('candidate'),t['remote_delta'])
+                    if pooled!='keep':
+                        t['why']=reason
+                        if self.now-t['ready']>=TRIAL_LIMIT:
+                            return self.finish('inconclusive',both,reason)
+                        return
+                return self.finish(decision,both,'Two independent blocks: '+t['why'])
+        if self.now-t['ready']>=TRIAL_LIMIT:
+            result='unmatched' if all(x['vote']=='unmatched' for x in t['votes']) else 'inconclusive'
+            self.finish(result,why='Trial timed out without confirmation: '+t['why'])
+
+    def watch(self,r):
+        t=self.accepted[-1]
+        name=t['name']
+        if t.get('candidate'):
+            r['aux_rtt']=self.lanes[t['target']-1].rtt
+            r['aux_loss']=r['aux_rtt'] is None
+        t['after'].append(r)
+        harm=urgent(t,t['after'])
+        if name=='MTU' and self.mtu!=t['kept_mtu']:
+            harm='Peer MTU agreement lost'
+        if len(t['after'])%BLOCK==0:
+            if self.vote(t,True)=='regression' and not harm:
+                harm='Two independent blocks: '+t['why']
+        if harm:
+            t['why']=harm
+            self.rollback(t)
+            self.backoff(t,'rollback')
+            self.accepted.clear()
+            self.cool=self.now+COOLDOWN
+            self.action=name+' post-trial rollback | '+harm
+            measured=t['after'][-2*BLOCK:]
+            t['split']=split_traffic(measured,self.dev)
+            audit(name+' post-trial rollback',t,'rollback',summarize(measured))
+            self.rows.clear()
+            return
+        if self.now<t['until']: return
+        # A low-confidence observation never revokes a previously valid keep.
+        if t.get('skipped'):
+            t['why']='No confirmed regression. Excluded block: '+t['skipped']
+        else:
+            t['why']='No confirmed regression during observation'
+        self.accepted.clear()
+        if self.iran and name in ('MTU','RPS-primary','RPS-NIC'):
+            label='capacity-'+str(self.target+1)
+            if label in self.retry_capacity:
+                since=self.retry_capacity.pop(label)
+                self.tried[label]=min(self.tried.get(label,self.now+RETRY),
+                                      max(self.now+60,since+COOLDOWN))
+                t['why']+='; '+label+' eligible for retest after cooldown if load stays high'
+        self.action=name+' retained | '+t['why']
+        audit(name+' observation',t,'retained',t.get('measured'))
+        self.cool=self.now+60
+        self.rows.clear()
+
+    def test_change(self,label,changes,b):
+        if not changes or self.now<self.tried.get(label,0): return False
+        # Never roll back a previous accepted trial on a journal overlap.
+        if set(changes).intersection(obj(RUN/'undo.json',{})): return False
+        self.begin(label,b,changes)
+        try: change(changes)
+        except (Problem,OSError) as exc:
+            self.finish('unsupported',why='Setting not applied: '+str(exc))
+        return True
+
     def decide(self,r):
         if self.trial: return self.evaluate(r)
+        if self.accepted: return self.watch(r)
         if len(self.rows)<6: return
-        b=summarize(list(self.rows)[-6:])
-        if self.accepted:
-            last=self.accepted[-1]
-            if (not last['name'].startswith('capacity') or b['loss']==0) and self.now<last['until'] and judgement(last['before'],b)=='regression':
-                self.rollback(last)
-                self.accepted.pop()
-                self.cool=self.now+300
-                self.action=last['name']+' post-trial rollback'
-                audit(self.action,last,'rollback',b)
-                self.rows.clear()
-                return
+        recent=list(self.rows)[-6:]
+        b=summarize(recent)
         if not self.other or not self.primary.ok or self.other['busy'] or self.now<self.cool: return
-        if b['loss'] or b['steal']>8 or self.other['mtu']!=self.mtu: return
+        if not b['valid'] or b['loss'] or b['steal']>=8 or self.other['mtu']!=self.mtu: return
         peer_hot=(len(self.remote_peak)>=5 and
                   sum(p>=90 and p-a>=10 for p,a in self.remote_peak)>=4)
-        hot=pressure(b)
+        hot=pressure(b) and sum(pressure(x) for x in recent)>=4
         if self.iran and self.target>1:
             if not peer_hot and b['peak']<50 and self.other['peak']<55:
                 self.quiet+=1
@@ -3044,23 +3314,20 @@ class Agent:
                     self.target-=1
                     self.distribute(True)
                     self.quiet=0
-                    self.cool=self.now+300
+                    self.cool=self.now+COOLDOWN
                     self.action='Draining surplus path for new connections'
                     audit(self.action,None,'low demand')
                     return
             else: self.quiet=0
-        # Separate time slots avoid simultaneous tests when both hosts are busy.
-        # Iran always gets the first minute of sustained demand.
-        if not self.iran and (self.now-self.start<110 or int(time.time())%300<200): return
-        if self.iran and int(time.time())%300>=185: return
-        if self.iran and self.target<self.limit and (hot or peer_hot) and b['pps']>=2500:
-            label='capacity-'+str(self.target+1)
-            if self.now>=self.tried.get(label,0) and len(self.active)==self.target:
-                self.begin(label,b)
-                self.target+=1
-                return
-        if not hot: return
-        if self.iran and self.now>=self.tried.get('MTU',0) and self.mtu==self.original:
+        # Leave time for the peer to receive the busy flag at slot boundaries.
+        slot=int(time.time())%300
+        if not self.iran and (self.now-self.start<110 or not 210<=slot<270): return
+        if self.iran and slot>=180: return
+        if not hot and not (self.iran and peer_hot): return
+        if self.other.get('revision')!=2 or self.other.get('paused')==1: return
+        # Verify the path first, then local receive steering. Reserve capacity
+        # tests for persistent pressure after cheaper changes have settled.
+        if hot and self.iran and self.now>=self.tried.get('MTU',0) and self.mtu==self.original:
             self.tried['MTU']=self.now+21600
             host=endpoint(self.dev)
             if host:
@@ -3070,14 +3337,23 @@ class Agent:
                     self.intent=v
                     return
                 self.warn('No larger verified IPv4 path MTU; kept original')
-        for label,changes in proposals(self.nic,self.dev,b):
-            if not changes or self.now<self.tried.get(label,0): continue
-            self.begin(label,b,changes)
-            try: change(changes)
-            except (Problem,OSError) as exc:
-                self.warn(str(exc))
-                self.finish('unsupported')
-            return
+        if hot:
+            for label,changes in proposals(self.nic,self.dev,b):
+                if not label.startswith('RPS-'): break
+                if self.test_change(label,changes,b): return
+        if self.iran and self.target<self.limit and b['pps']>=2500:
+            label='capacity-'+str(self.target+1)
+            pending=self.lanes[self.target-1].dev
+            residual=split_traffic(recent,self.dev).get(pending,{})
+            if (self.now>=self.tried.get(label,0) and len(self.active)==self.target
+                    and residual.get('mbps',0)<.1 and residual.get('pps',0)<5):
+                self.begin(label,b)
+                self.target+=1
+                return
+        if hot:
+            for label,changes in proposals(self.nic,self.dev,b):
+                if not label.startswith('RPS-') and self.test_change(label,changes,b): return
+
     def step(self):
         self.now=time.monotonic()
         if (CONF/'lb.conf').exists() and self.iran:
@@ -3100,7 +3376,14 @@ class Agent:
         self.other=self.channel.exchange()
         self.coordinate()
         if (RUN/'drain').exists():
-            if self.trial: self.finish('draining')
+            if self.trial: self.finish('draining',why='Maintenance drain requested')
+            if self.accepted:
+                t=self.accepted.pop()
+                t['why']='Observation ended for maintenance drain'
+                audit(t['name']+' observation',t,'drain',t.get('measured'))
+            self.rows.clear()
+            self.remote_peak.clear()
+            self.cool=self.now+60
             if self.iran: unhook()
             self.target=1
             self.active=[self.dev]
@@ -3108,7 +3391,13 @@ class Agent:
         else:
             self.distribute()
             self.decide(r)
-        state=dict(dev=self.dev,time=time.strftime('%F %T'),target=self.target,paired=bool(self.other),
+        latest=self.trial or (self.accepted[-1] if self.accepted else None)
+        state=dict(dev=self.dev,version=VERSION,peer_revision=self.other.get('revision',1) if self.other else None,
+                   watching=self.accepted[-1]['name'] if self.accepted else '-',
+                   shares=split_traffic([r],self.dev),last_votes=latest['votes'][-2:] if latest else [],
+                   costs=costs(r),cooldown_s=max(0,int(self.cool-self.now)),
+                   retry_s={k:int(v-self.now) for k,v in self.tried.items() if v>self.now},
+                   time=time.strftime('%F %T'),target=self.target,paired=bool(self.other),
                    active=self.active if self.iran else 'managed by Iran',action=self.action,
                    trial=self.trial['name'] if self.trial else '-',sample=r,
                    loss_pct=round(100*sum(self.recent)/len(self.recent),2),
@@ -3236,13 +3525,75 @@ def selftest():
             path.write_text('a\n')
             undo_keys()
             ok('respect external override',read(path)=='a')
+    # Regression cases with synthetic, rounded 5-core workloads. Compare
+    # packets as well as bytes. A prior keep is not revoked for a load change.
+    start=dict(b,avg=64.8,peak=87.4,soft=81.49,mbps=850,pps=96420)
+    low_peak=dict(start,avg=65.1,peak=72.4,soft=65.2,mbps=780,pps=90980)
+    busier=dict(start,avg=69.65,peak=77.7,soft=71.3,mbps=999,pps=109765)
+    ok('busy CPU improved under comparable load',judgement(start,low_peak)=='keep')
+    ok('high demand not a CPU regression',judgement(start,busier)=='unmatched')
+    ok('raw CPU rise alone does not reject a change',
+       judgement(start,dict(start,mbps=920,pps=104000,avg=69.6,peak=80))=='keep')
+    ok('ignore a major change in PPS only',judgement(start,dict(start,pps=70000))=='unmatched')
+    ok('cost per packet and throughput',all(differences(start,busier)[k]<0
+       for k in ('cpu_per_pps_delta_pct','cpu_per_mbps_delta_pct')))
+    ok('loss evaluated even when load differs',judgement(start,dict(busier,loss=.5))=='regression')
+    ok('steal prevents a CPU comparison',judgement(start,dict(start,steal=10))=='unmatched')
+    ok('discard invalid counter deltas',judgement(start,dict(start,valid=False))=='unmatched')
+    ok('zero counters do not divide by zero',judgement(start,dict(start,pps=0))=='unmatched')
+    ok('host saturation veto',judgement(dict(start,avg=89),dict(start,avg=94))=='regression')
+    ok('both costs rose at similar demand',judgement(start,dict(start,avg=75))=='regression')
+    high=dict(start,avg=81,peak=94)
+    trial=dict(before=start,votes=[])
+    def block(row):
+        return record_block(trial,[dict(row,rates={}) for _ in range(BLOCK)],'awg0',watch=True)
+    ok('one bad interval is not enough',block(high)=='pending')
+    ok('incomparable sample breaks the sequence',block(busier)=='pending' and block(high)=='pending')
+    ok('two independent intervals trigger rollback',block(high)=='regression')
+    ok('one transient drop alone is tolerated',not urgent(trial,[start,dict(start,drop=100)]))
+    ok('two severe drops trigger a safety stop',bool(urgent(trial,[dict(start,drop=100)]*2)))
+    row=dict(rates={'awg0':[70,10,70,10,0,0],'np5p1':[19,1,39,1,0,0],'eth0':[200,100,200,100,0,0]})
+    shares=split_traffic([row],'awg0')
+    ok('only tunnel byte rates contribute',shares['np5p1']['mbps_pct']==20)
+    ok('packet and byte shares can differ',shares['np5p1']['pps_pct']==33.33)
+    ok('measurable candidate traffic',enough_traffic([row],'awg0','np5p1'))
+    ok('no credit for absent tunnels',not enough_traffic([row],'awg0','np5p2'))
+    ok('no credit for one-way bytes',not enough_traffic(
+        [dict(rates={'awg0':[100,0,100,0],'np5p1':[12,0,15,0]})],'awg0','np5p1'))
+
     print(len(passed),'offline checks passed. No live tunnel or firewall actions.')
+
+def safe_upgrade(dev):
+    m=meta(dev)
+    require(m.get('ROLE') in ('iran','foreign'),'Cannot identify primary')
+    f=RUN/'status.json'
+    st=obj(f,{})
+    require(st.get('dev')==dev and 0<=time.time()-f.stat().st_mtime<35,
+            'No current status sample for the requested service')
+    require(st.get('trial')=='-' and st.get('watching','-')=='-',
+            'Wait for the trial or observation to finish')
+    require(st.get('paired') and st.get('target')==1 and st['sample'].get('rtt') is not None,
+            'Need a healthy paired primary and target=1. Drain Iran first.')
+    if m['ROLE']=='iran':
+        require(st.get('active')==[dev] and (RUN/'drain').is_file() and
+                st.get('action')=='Draining; primary only' and not (RUN/'balance.json').exists(),
+                'Run --drain on Iran and wait for status to show primary only')
+    candidates=[name for name in st.get('lanes',{}) if owned(name)]
+    for name in candidates:
+        v=st['sample']['rates'].get(name,[])
+        require(len(v)>=4 and sum(v[:2])<=.01 and sum(v[2:4])<=4,
+                'Residual activity on '+name+'. Wait for auxiliary traffic to drain.')
+    # The RC1 stop hook deletes standby links. Continuous idle counters are
+    # only a precaution, not proof that all sleeping connections have ended.
+    print('Readiness checks passed on',m['ROLE'],dev,'| auxiliary links:',len(candidates))
+
 
 def main():
     args=sys.argv[1:]
     require(args,'Missing command')
     op=args[0]
     if op=='selftest': return selftest()
+    if op=='replay': return replay(obj(STORE/'history.json',[]))
     if op=='history':
         for event in obj(STORE/'history.json',[]): print(json.dumps(event))
         return
@@ -3254,6 +3605,7 @@ def main():
             else: serve(discover(read(STORE/'primary')))
         return
     dev=discover(args[1] if len(args)>1 and args[1] else (read(STORE/'primary') if op!='identify' else ''))
+    if op=='safe-upgrade': return safe_upgrade(dev)
     if op=='identify': print(dev)
     elif op=='check': check(dev)
     elif op in ('status','monitor'): inspect(dev,op=='monitor')
@@ -3339,7 +3691,7 @@ np_install() (
       ok "Already running for $dev. No service restart."
       exit 0
     fi
-    die "Different automatic engine active. Drain and restore it before upgrading."
+    die "Different engine active. Drain Iran before using --upgrade."
   fi
   touch "$NP_STORE/managed"
   printf '%s\n' "$dev" > "$NP_STORE/primary.new"
@@ -3364,6 +3716,111 @@ np_install() (
   die "No first sample. Automatic service stopped. Check journalctl -u netplas5 -n 30."
 )
 
+# RC1 and RC2 share the same service contract. Only replace a known build.
+# Keep the original program for local startup recovery. Never touch awg0.conf.
+np_upgrade() (
+  set -e
+  local stage dev had_drain=2 stopped=0 success=0
+  [[ -f "$NP_STORE/managed" && -s "$NP_ROOT/engine.py" && -s "$NP_UNIT" && -s "$NP_STORE/primary" ]] ||
+    die "No managed RC1 installation. For a fresh agent use --auto."
+  exec 8>/run/netplas5-install.lock
+  flock -n 8 || die "Another install or restore is running."
+  dev=$(cat "$NP_STORE/primary")
+  [[ "$dev" =~ ^awg[0-9]{1,3}$ ]] || die "Unknown primary."
+  [[ -z "${1:-}" || "$dev" == "$1" ]] || die "Primary mismatch."
+  systemctl is-active --quiet netplas5.service || die "The old service is not active. Check --status first."
+  stage=$(mktemp -d "$NP_ROOT/upgrade.XXXXXXXX")
+  upgrade_end() {
+    local rc=$?
+    trap - EXIT INT TERM
+    set +e
+    if (( ! success )); then
+      if (( stopped )); then
+        err "RC2 startup incomplete. Restoring saved RC1 engine."
+        systemctl stop netplas5.service
+        if install -m 600 "$NP_ROOT/engine.rc1.prev" "$stage/revert.py" &&
+           mv -f "$stage/revert.py" "$NP_ROOT/engine.py" &&
+           systemctl start netplas5.service; then
+          # RC1 clears its drain marker at startup. Wait until after cleanup.
+          local ready=0
+          for _ in {1..25}; do
+            if systemctl is-active --quiet netplas5.service &&
+               [[ -s "$NP_RUN/status.json" ]] &&
+               ! grep -Fq '"version":' "$NP_RUN/status.json"; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if (( ready )); then
+            info "RC1 reported status again. Verify --status on both hosts."
+          else
+            err "Could not verify RC1 recovery. Check journalctl -u netplas5."
+          fi
+        else
+          err "Manual recovery needed. See journalctl -u netplas5."
+        fi
+      fi
+      if (( had_drain == 1 )); then
+        [[ ! -d "$NP_RUN" ]] || touch "$NP_RUN/drain"
+      elif (( had_drain == 0 )); then
+        rm -f -- "$NP_RUN/drain"
+      fi
+    fi
+    rm -rf -- "$stage"
+    exit "$rc"
+  }
+  trap upgrade_end EXIT
+  trap 'exit 130' INT TERM
+  np_engine > "$stage/engine.py"
+  np_unit > "$stage/netplas5.service"
+  cmp -s "$stage/netplas5.service" "$NP_UNIT" || die "Custom service detected. Nothing replaced."
+  if cmp -s "$stage/engine.py" "$NP_ROOT/engine.py"; then
+    success=1
+    ok "This RC2 build is already installed. No restart."
+    exit 0
+  fi
+  [[ $(sha256sum "$NP_ROOT/engine.py" | cut -d' ' -f1) == 9ac34a1c7fca7bd8a095d98b2749e95f0710454350123f1da2158cf49bf118bc ]] ||
+    die "Unknown or modified RC1 engine. No automatic replacement."
+  /usr/bin/python3 -I -m py_compile "$stage/engine.py"
+  /usr/bin/python3 -I "$stage/engine.py" selftest >/dev/null
+  np_python check "$dev"
+  np_python safe-upgrade "$dev"
+  if [[ -f "$NP_RUN/drain" ]]; then had_drain=1; else had_drain=0; fi
+  touch "$NP_RUN/drain"
+  info "Waiting for a second idle sample. RC1 live tuning will reset on service stop."
+  sleep 12
+  for _ in {1..15}; do
+    if [[ "$NP_RUN/status.json" -nt "$NP_RUN/drain" ]] &&
+       grep -Fq '"action": "Draining; primary only"' "$NP_RUN/status.json"; then
+      break
+    fi
+    sleep 1
+  done
+  [[ -f "$NP_RUN/drain" && "$NP_RUN/status.json" -nt "$NP_RUN/drain" ]] &&
+    grep -Fq '"action": "Draining; primary only"' "$NP_RUN/status.json" ||
+    die "No fresh primary-only sample. Old service left in place."
+  np_python safe-upgrade "$dev"
+  install -m 600 "$NP_ROOT/engine.py" "$stage/engine.rc1.prev"
+  mv -f "$stage/engine.rc1.prev" "$NP_ROOT/engine.rc1.prev"
+  stopped=1
+  systemctl stop netplas5.service
+  [[ ! -e "$NP_RUN/status.json" && ! -e "$NP_RUN/balance.json" && ! -e "$NP_RUN/mtu.json" &&
+     ! -e "$NP_RUN/undo.json" && ! -e "$NP_RUN/rules.json" ]] || die "RC1 cleanup incomplete."
+  mv -f "$stage/engine.py" "$NP_ROOT/engine.py"
+  systemctl start netplas5.service
+  for _ in {1..25}; do
+    if systemctl is-active --quiet netplas5.service &&
+       grep -q '"version": "5.0-rc2"' "$NP_RUN/status.json" 2>/dev/null; then
+      success=1
+      ok "RC2 started. Primary and history retained. Confirm peer revision 2 on both hosts."
+      exit 0
+    fi
+    sleep 1
+  done
+  die "No RC2 status received."
+)
+
 np_restore() (
   set -e
   [[ -e "$NP_STORE/managed" ]] || { info "No automatic installation found."; exit 0; }
@@ -3380,13 +3837,15 @@ np_restore() (
 
 np_help() {
   cat <<'HELP'
-Netplas 5.0-rc1 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu retained
+Netplas 5.0-rc2 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu retained
   --self-test           Local tests, no root or network needed
   --check [awg0]        Read-only preflight of an existing primary
   --auto [awg0]         Start automatic mode once on each host (foreign first)
   --status [awg0]       Host, CPU, queues, trial state, throughput and drops
   --monitor [awg0]      Include a live two-second sample, no writes
-  --history             Last 40 local decisions, without keys
+  --history             Last 80 local decisions with reasons and normalized CPU costs
+  --replay              Read-only evaluation of past measurement pairs
+  --upgrade [awg0]      From stock RC1 only. Drain Iran, upgrade foreign then Iran
   --drain               Stop new auxiliary assignments on Iran, keep links up
   --resume              Resume automatic management after a drain
   --restore             Stop auto and revert its live settings on this host
@@ -3404,7 +3863,8 @@ esac
 [[ $EUID -eq 0 ]] || die "Run this script as root."
 case "${1:-}" in
   --auto) np_install "${2:-}"; exit $? ;;
-  --check|--monitor|--status|--history) np_python "${1#--}" "${2:-}"; exit $? ;;
+  --upgrade) np_upgrade "${2:-}"; exit $? ;;
+  --check|--monitor|--status|--history|--replay) np_python "${1#--}" "${2:-}"; exit $? ;;
   --drain|--resume)
     systemctl is-active --quiet netplas5 || die "Automatic mode is not running."
     if [[ "$1" == --drain ]]; then
