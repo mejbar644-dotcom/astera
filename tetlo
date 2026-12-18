@@ -1,0 +1,3682 @@
+#!/usr/bin/env bash
+# ============================================================
+#  Local revision based on Netplas v4.9.1. Not an upstream release.
+#  --help for the automatic workflow. The legacy options are still available.
+#  AmneziaWG Anti-Filter Tunnel v5.0-rc1 (Iran <-> Foreign)
+#  - Auto-detect SSH port on the Iran server (never lock yourself out)
+#  - Token v4.3 (S3/S4/MTU at the end) + backward compat with v4 / v4.2
+#  - S3/S4 only written when the installed amneziawg supports them
+#  - UDP buffer tuning, MTU in token (default 1280), auto UFW rule
+#  - Iran watchdog, richer diagnostics, zero-downtime peer update
+#  - Daily port rotation (10-port pool, switch 06:00 Iran time, both sides)
+#  - Emergency port switch, show token/pubkey, selective forwarding (Iran)
+#  - Multi-tunnel: awg0, awg1, ... each with its own subnet/services/locks/chain
+#  - NEW v4.7: overview table of ALL tunnels (option 8 / option 4 -> all)
+#  - NEW v4.7: per-tunnel LABEL
+#  - NEW v4.7: edit FWD_PORTS / KEEP_TCP_PORTS live, no reinstall (option 9)
+#  - NEW v4.7: automatic RPS tuning on the foreign server (option 10 / at install)
+#  - NEW v4.7: Quick-Add (option 11): add another Iran server in one step, paste its key right there
+#  - NEW v4.7: colored NETPLAS banner, status bar and a static, categorized menu (fixed option numbers)
+#  - NEW v4.7: persistent traffic stats with vnstat (option 12): main NIC + every tunnel, survives port rotation
+# ============================================================
+
+set -uo pipefail
+umask 077
+
+CFG_DIR="/etc/amnezia/amneziawg"
+CIDR="30"
+KEEP_TCP_PORTS="22,80,443,10052"   # ports that must stay on the Iran server
+DEFAULT_MTU=1280
+TOKEN_VER="v4.5"
+
+WATCHDOG_BIN="/usr/local/bin/awg-watchdog.sh"
+WATCHDOG_UNIT="/etc/systemd/system/awg-watchdog@.service"
+ROTATE_BIN="/usr/local/bin/awg-rotate.sh"
+ROTATE_UNIT="/etc/systemd/system/awg-rotate@.service"
+RPS_BIN="/usr/local/bin/awg-rps.sh"
+RPS_UNIT="/etc/systemd/system/awg-rps.service"
+RPS_CRON="/etc/cron.d/awg-rps"
+PORTS=""
+UFW_PORTS=""
+LABEL=""
+
+USERSPACE=0
+USE_S34=0
+ROT_OFFSET=0
+FWD_MODE="all"
+FWD_PORTS=""
+
+# ---------- per-interface state (multi-tunnel) ----------
+set_iface() { # NAME -> every per-tunnel resource is derived from the name
+  IFACE=$1
+  CFG="${CFG_DIR}/${IFACE}.conf"
+  META="${CFG_DIR}/${IFACE}.meta"
+  LOCK="/run/awg-rotate-${IFACE}.lock"
+  LAST="/run/awg-rotate-${IFACE}.last"
+  DNAT_CHAIN="AWG_DNAT_${IFACE}"
+  WATCHDOG_CRON="/etc/cron.d/awg-watchdog-${IFACE}"
+  ROTATE_CRON="/etc/cron.d/awg-rotate-${IFACE}"
+}
+set_subnet() { # IDX -> 10.0.IDX.0/30  (.1 foreign, .2 Iran)
+  IDX=$1
+  IR_ADDR="10.0.${IDX}.2"
+  FR_ADDR="10.0.${IDX}.1"
+}
+set_iface awg0
+set_subnet 0
+
+# ---------- colors (safe when TERM is unset / not a terminal) ----------
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && tput setaf 1 >/dev/null 2>&1; then
+  CYAN=$(tput setaf 6); YELLOW=$(tput setaf 3); GREEN=$(tput setaf 2)
+  RED=$(tput setaf 1); BLUE=$(tput setaf 4); BOLD=$(tput bold); RESET=$(tput sgr0)
+  DIM=$(tput dim 2>/dev/null || true); GRAY=$DIM
+  if (( $(tput colors 2>/dev/null || echo 0) >= 16 )); then GRAY=$(tput setaf 8); fi
+else
+  CYAN=""; YELLOW=""; GREEN=""; RED=""; BLUE=""; BOLD=""; RESET=""; DIM=""; GRAY=""
+fi
+# thin rules / separators: Unicode only when the locale is UTF-8
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) HL="─"; VL="│" ;;
+  *)                                HL="-"; VL="|" ;;
+esac
+info()  { echo "${CYAN}[*]${RESET} $*"; }
+ok()    { echo "${GREEN}[+]${RESET} $*"; }
+warn()  { echo "${YELLOW}[!]${RESET} $*"; }
+err()   { echo "${RED}[x]${RESET} $*" >&2; }
+die()   { err "$*"; exit 1; }
+
+banner() {
+  local -a art
+  local -a grad=("${BOLD}${CYAN}" "${BOLD}${CYAN}" "${CYAN}" "${BLUE}" "${BOLD}${BLUE}")
+  local i
+  mapfile -t art <<'NETPLAS_ART'
+ _   _ _____ _____ ____  _        _    ____  
+| \ | | ____|_   _|  _ \| |      / \  / ___| 
+|  \| |  _|   | | | |_) | |     / _ \ \___ \ 
+| |\  | |___  | | |  __/| |___ / ___ \ ___) |
+|_| \_|_____| |_| |_|   |_____/_/   \_\____/ 
+NETPLAS_ART
+  echo
+  for i in "${!art[@]}"; do
+    printf '  %s%s%s\n' "${grad[i % ${#grad[@]}]}" "${art[i]}" "$RESET"
+  done
+  echo "  ${BOLD}AmneziaWG Anti-Filter Tunnel${RESET} ${CYAN}v5.0-rc1${RESET}   ${GRAY}GitHub: Netplas${RESET}"
+}
+
+
+
+# ---------- helpers ----------
+rnd() { # rnd MIN MAX  -> uniform-ish random integer
+  local min=$1 max=$2 span=$(( $2 - $1 + 1 ))
+  echo $(( min + ( $(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % span ) ))
+}
+
+main_iface() {
+  ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}'
+}
+
+pub_ip() { curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true; }
+
+is_num() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+
+valid_mtu() { is_num "${1:-}" && (( $1 >= 576 && $1 <= 1500 )); }
+
+ask_mtu() { # sets MTU
+  local in
+  info "Higher MTU (1360-1380) = fewer packets and less CPU; 1280 is the safest. Same value on both sides."
+  read -rp "Tunnel MTU [${DEFAULT_MTU}]: " in
+  MTU=${in:-$DEFAULT_MTU}
+  valid_mtu "$MTU" || die "Invalid MTU '${MTU}' (allowed: 576-1500)."
+}
+
+ask_label() { # sets LABEL (optional, shown in the overview table)
+  local in
+  read -rp "Label for this tunnel (optional, e.g. tehran-main) [none]: " in
+  in=${in//[^A-Za-z0-9_.-]/_}
+  LABEL=${in:0:14}
+}
+
+# ---------- daily port rotation ----------
+# Both servers derive the SAME port from (PSK + day number); nothing is sent
+# over the network. The "day" flips at 06:00 Iran time (UTC+3:30 = 02:30 UTC).
+# Every cycle of N days is a full shuffle of the pool, so no port repeats
+# inside a cycle.
+rot_port() { # rot_port [DAY_OFFSET] -> port for that day
+  local off=${1:-0} day n cycle pos p
+  local -a pool
+  read -ra pool <<< "${PORTS//,/ }"
+  n=${#pool[@]}; (( n > 0 )) || return 1
+  day=$(( ( $(date -u +%s) - 9000 ) / 86400 + off + ${ROT_OFFSET:-0} ))
+  cycle=$(( day / n )); pos=$(( day % n ))
+  for p in "${pool[@]}"; do
+    printf '%s %s\n' "$(printf '%s:%s:%s' "$PSK" "$cycle" "$p" | sha256sum | cut -c1-16)" "$p"
+  done | LC_ALL=C sort | sed -n "$((pos + 1))p" | cut -d' ' -f2
+}
+
+# Every UDP port already claimed by ANOTHER tunnel on this server: the current
+# PORT plus all entries of the rotation pool PORTS, read from each *.meta file.
+# One port per line, unique, sorted. (The tunnel being created has no .meta yet,
+# and $META is excluded anyway so re-runs never conflict with themselves.)
+used_ports() {
+  local f v
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" && "$f" != "$META" ]] || continue
+    for v in PORT PORTS; do
+      sed -n "s/^${v}=//p" "$f" | head -n1 | tr ',' '\n'
+    done
+  done | grep -E '^[0-9]+$' | sort -un
+}
+
+port_in_use() { used_ports | grep -qx "${1:-x}"; } # PORT -> 0 if another tunnel uses it
+
+gen_ports() { # 10 unique random ports (not used by other tunnels) -> PORTS
+  local -a arr=(); local p x dup used
+  used=$(used_ports)
+  while (( ${#arr[@]} < 10 )); do
+    p=$(rnd 20000 60000); dup=0
+    for x in "${arr[@]:-}"; do [[ "$x" == "$p" ]] && dup=1; done
+    grep -qx "$p" <<< "$used" && dup=1
+    (( dup )) || arr+=("$p")
+  done
+  PORTS=$(IFS=,; echo "${arr[*]}")
+}
+
+ensure_time_sync() {
+  command -v timedatectl >/dev/null 2>&1 || { warn "timedatectl not found - make sure the clock is accurate (NTP)."; return 0; }
+  timedatectl set-ntp true >/dev/null 2>&1 || true
+  sleep 1
+  if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then
+    ok "System clock is NTP-synchronized."
+  else
+    warn "Clock is NOT confirmed NTP-synchronized. Port rotation needs both servers' clocks within a few seconds of each other."
+  fi
+}
+
+# ---------- SSH port protection (Iran) ----------
+add_keep_port() {
+  local p=$1
+  is_num "$p" && (( p >= 1 && p <= 65535 )) || return 1
+  case ",${KEEP_TCP_PORTS}," in *",${p},"*) return 0 ;; esac
+  KEEP_TCP_PORTS="${KEEP_TCP_PORTS},${p}"
+  ok "SSH port ${p} added to KEEP_TCP_PORTS."
+}
+
+ensure_ssh_port_kept() {
+  local p found=0
+  KEEP_TCP_PORTS=${KEEP_TCP_PORTS// /}
+
+  # 1) the port of the CURRENT ssh session (4th field of SSH_CONNECTION)
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    p=$(awk '{print $4}' <<< "$SSH_CONNECTION")
+    add_keep_port "$p" && found=1
+  fi
+
+  # 2) sudo usually strips SSH_CONNECTION -> ask sshd what it listens on
+  if [[ $found -eq 0 ]] && command -v sshd >/dev/null 2>&1; then
+    while read -r p; do
+      add_keep_port "$p" && found=1
+    done < <(sshd -T 2>/dev/null | awk '$1=="port"{print $2}')
+  fi
+
+  # 3) last resort: listening sockets owned by sshd
+  if [[ $found -eq 0 ]] && command -v ss >/dev/null 2>&1; then
+    while read -r p; do
+      add_keep_port "$p" && found=1
+    done < <(ss -H -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}' | sort -un)
+  fi
+
+  if [[ $found -eq 0 ]]; then
+    warn "Could not detect the SSH port automatically. Make sure it is in: ${KEEP_TCP_PORTS}"
+  fi
+  info "TCP ports kept on Iran server: ${KEEP_TCP_PORTS}"
+}
+
+# ---------- install ----------
+detect_os() {
+  . /etc/os-release 2>/dev/null || true
+  OS_ID="${ID:-unknown}"; OS_LIKE="${ID_LIKE:-}"; OS_CODENAME="${VERSION_CODENAME:-}"
+}
+
+install_tools() {
+  detect_os
+  info "Installing prerequisites..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl wget git iptables iproute2 openresolv \
+      software-properties-common ca-certificates build-essential \
+      "linux-headers-$(uname -r)" >/dev/null 2>&1 || \
+  apt-get install -y -qq curl wget git iptables iproute2 \
+      software-properties-common ca-certificates build-essential >/dev/null 2>&1
+
+  if [[ "$OS_ID" == "ubuntu" ]]; then
+    add-apt-repository -y ppa:amnezia/ppa >/dev/null 2>&1 || true
+    apt-get update -qq
+    apt-get install -y -qq amneziawg amneziawg-tools >/dev/null 2>&1 || true
+  fi
+
+  if ! command -v awg >/dev/null 2>&1; then
+    warn "Package not available; building amneziawg-tools from source..."
+    local build; build=$(mktemp -d) || die "No build directory."
+    git clone -q --depth 1 https://github.com/amnezia-vpn/amneziawg-tools "$build/awg-tools" \
+      || die "Cannot fetch amneziawg-tools."
+    make -s -C "$build/awg-tools"/src -j"$(nproc)" >/dev/null \
+      && make -s -C "$build/awg-tools"/src install >/dev/null \
+      || die "Build of amneziawg-tools failed."
+  fi
+  command -v awg >/dev/null 2>&1 || die "'awg' still not found."
+  ok "amneziawg-tools ready ($(command -v awg))."
+  install_vnstat || true
+}
+
+kernel_ok() {
+  modprobe amneziawg >/dev/null 2>&1
+  ip link add dev awgtest type amneziawg >/dev/null 2>&1 || return 1
+  ip link del awgtest >/dev/null 2>&1
+  return 0
+}
+
+install_userspace() {
+  command -v amneziawg-go >/dev/null 2>&1 && { ok "amneziawg-go already installed."; return 0; }
+  warn "Kernel module unavailable (LXC/OpenVZ detected). Installing amneziawg-go..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y -qq golang-go >/dev/null 2>&1 || apt-get install -y -qq golang >/dev/null 2>&1
+  command -v go >/dev/null 2>&1 || die "Go toolchain not available."
+  local build; build=$(mktemp -d) || die "No build directory."
+  git clone -q --depth 1 https://github.com/amnezia-vpn/amneziawg-go "$build/awg-go" \
+    || die "Cannot fetch amneziawg-go."
+  ( cd "$build/awg-go" && go build -o /usr/local/bin/amneziawg-go . ) >/dev/null 2>&1 \
+    || die "Build of amneziawg-go failed."
+  chmod +x /usr/local/bin/amneziawg-go
+  [[ -e /dev/net/tun ]] || { mkdir -p /dev/net; mknod /dev/net/tun c 10 200 2>/dev/null; chmod 600 /dev/net/tun; }
+  ok "amneziawg-go installed."
+}
+
+# Does the INSTALLED awg (tool + kernel module / userspace daemon) accept S3/S4 ?
+probe_s34() {
+  local dev="awgprobe" keyfile rc=1
+  ip link del "$dev" >/dev/null 2>&1 || true
+
+  if [[ $USERSPACE -eq 0 ]]; then
+    ip link add dev "$dev" type amneziawg >/dev/null 2>&1 || return 1
+  else
+    amneziawg-go "$dev" >/dev/null 2>&1 || return 1
+    sleep 1
+  fi
+
+  keyfile=$(mktemp)
+  awg genkey > "$keyfile"
+  if awg set "$dev" private-key "$keyfile" s3 11 s4 13 >/dev/null 2>&1 \
+     && awg showconf "$dev" 2>/dev/null | grep -Eq '^S3 *= *11$' \
+     && awg showconf "$dev" 2>/dev/null | grep -Eq '^S4 *= *13$'; then
+    rc=0
+  fi
+  rm -f "$keyfile"
+
+  ip link del "$dev" >/dev/null 2>&1 || true
+  pkill -f "amneziawg-go ${dev}" >/dev/null 2>&1 || true
+  return $rc
+}
+
+setup_backend() {
+  if kernel_ok; then
+    ok "Kernel module 'amneziawg' works."
+    echo "amneziawg" > /etc/modules-load.d/amneziawg.conf
+    USERSPACE=0
+  else
+    install_userspace
+    USERSPACE=1
+  fi
+  mkdir -p /etc/default
+  if [[ $USERSPACE -eq 1 ]]; then
+    cat > /etc/default/amneziawg <<'EOF'
+WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
+AWG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
+WG_SUDO=1
+EOF
+  else
+    : > /etc/default/amneziawg
+  fi
+
+  if probe_s34; then
+    USE_S34=1
+    ok "Installed AmneziaWG supports S3/S4 (v2.0 padding)."
+  else
+    USE_S34=0
+    warn "Installed AmneziaWG does NOT support S3/S4 -> they will be disabled."
+  fi
+}
+
+# ---------- obfuscation profile ----------
+gen_profile() {
+  JC=$(rnd 3 8)
+  JMIN=$(rnd 40 90)
+  JMAX=$(rnd $((JMIN + 60)) 1000)
+
+  S1=$(rnd 20 140)
+  S2=$(rnd 20 140)
+  while [[ $((S1 + 56)) -eq $S2 ]]; do S2=$(rnd 20 140); done
+
+  if [[ $USE_S34 -eq 1 ]]; then
+    S3=$(rnd 10 60)
+    case "${S4_MODE:-normal}" in
+      off) S4=0 ;;
+      low) S4=$(rnd 4 8) ;;
+      *)   S4=$(rnd 10 30) ;;
+    esac
+  else
+    S3=0; S4=0
+  fi
+
+  H1=$(rnd 100000 2147483000); H2=$(rnd 100000 2147483000)
+  H3=$(rnd 100000 2147483000); H4=$(rnd 100000 2147483000)
+  while [[ "$H2" == "$H1" ]]; do H2=$(rnd 100000 2147483000); done
+  while [[ "$H3" == "$H1" || "$H3" == "$H2" ]]; do H3=$(rnd 100000 2147483000); done
+  while [[ "$H4" == "$H1" || "$H4" == "$H2" || "$H4" == "$H3" ]]; do H4=$(rnd 100000 2147483000); done
+}
+
+# v4.4 layout: new fields are always APPENDED so old fields never shift.
+encode_token() {
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    "$TOKEN_VER" "$FOREIGN_IP" "$AWG_PORT" "$FR_PUB" "$PSK" \
+    "$JC" "$JMIN" "$JMAX" "$S1" "$S2" "$H1" "$H2" "$H3" "$H4" \
+    "$S3" "$S4" "$MTU" "${PORTS:-}" "${IDX:-0}" "${ROT_OFFSET:-0}" \
+    | base64 -w0
+}
+
+decode_token() {
+  local raw; raw=$(echo "$1" | tr -d ' \n\r' | base64 -d 2>/dev/null) || die "Invalid token."
+  local V="" TOKEN_MTU=""
+  FOREIGN_IP=""; AWG_PORT=""; FR_PUB=""; PSK=""; PORTS=""; TOKEN_IDX=0; ROT_OFFSET=0
+  JC=""; JMIN=""; JMAX=""; S1=""; S2=""; S3=0; S4=0; H1=""; H2=""; H3=""; H4=""
+  IFS='|' read -r V _ <<< "$raw"
+
+  case "$V" in
+    v4.5)  # ...|S3|S4|MTU|PORTS|IDX|ROT_OFFSET
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS TOKEN_IDX ROT_OFFSET <<< "$raw" ;;
+    v4.4)  # ...|S1|S2|H1..H4|S3|S4|MTU|PORTS
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU PORTS <<< "$raw" ;;
+    v4.3)  # ...|S1|S2|H1..H4|S3|S4|MTU   (no rotation)
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 S3 S4 TOKEN_MTU <<< "$raw" ;;
+    v4.2)  # old layout: S3/S4 sit between S2 and H1
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 S3 S4 H1 H2 H3 H4 <<< "$raw" ;;
+    v4)    # oldest layout: no S3/S4 at all
+      IFS='|' read -r V FOREIGN_IP AWG_PORT FR_PUB PSK JC JMIN JMAX S1 S2 H1 H2 H3 H4 <<< "$raw"
+      S3=0; S4=0 ;;
+    *) die "Token version mismatch (got '${V}')." ;;
+  esac
+
+  [[ -n "$FR_PUB" && -n "$AWG_PORT" && -n "$FOREIGN_IP" && -n "$PSK" ]] || die "Token is incomplete."
+  local v pp
+  for v in AWG_PORT JC JMIN JMAX S1 S2 S3 S4 H1 H2 H3 H4 TOKEN_IDX ROT_OFFSET; do
+    is_num "${!v}" || die "Token field ${v} is invalid (${!v:-empty})."
+  done
+  (( TOKEN_IDX <= 255 )) || die "Token tunnel number is invalid."
+  if [[ -n "$PORTS" ]]; then
+    for pp in ${PORTS//,/ }; do
+      is_num "$pp" && (( pp >= 1 && pp <= 65535 )) || die "Token port pool is invalid."
+    done
+  fi
+
+  valid_wg_key "$FR_PUB" && valid_wg_key "$PSK" || die "Invalid key in token."
+  [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "Invalid endpoint."
+  # MTU: only v4.3+ tokens carry it; otherwise ask later
+  if [[ -n "$TOKEN_MTU" ]] && valid_mtu "$TOKEN_MTU"; then
+    MTU="$TOKEN_MTU"; MTU_FROM_TOKEN=1
+  else
+    MTU=""; MTU_FROM_TOKEN=0
+  fi
+}
+
+# ---------- config writers ----------
+common_iface_block() {
+  cat <<EOF
+[Interface]
+PrivateKey = ${PRIV}
+Address = ${SELF_ADDR}/${CIDR}
+ListenPort = ${AWG_PORT}
+MTU = ${MTU}
+Jc = ${JC}
+Jmin = ${JMIN}
+Jmax = ${JMAX}
+S1 = ${S1}
+S2 = ${S2}
+EOF
+  # S3/S4 only when supported by this install AND enabled by the token
+  if [[ $USE_S34 -eq 1 ]]; then
+    (( ${S3:-0} > 0 )) && echo "S3 = ${S3}"
+    (( ${S4:-0} > 0 )) && echo "S4 = ${S4}"
+  fi
+  cat <<EOF
+H1 = ${H1}
+H2 = ${H2}
+H3 = ${H3}
+H4 = ${H4}
+EOF
+}
+
+# nat-table rules that follow the pool RETURN rule inside the DNAT chain:
+#   1) keep-TCP RETURN   2) DNAT of TCP+UDP (all or selective)
+# Used by write_iran_cfg (as PostUp lines) AND by edit_forwarding (live apply).
+iran_rule_specs() {
+  local C="$DNAT_CHAIN"
+  echo "-A ${C} -p tcp -m multiport --dports ${KEEP_TCP_PORTS} -j RETURN"
+  if [[ "$FWD_MODE" == "selective" ]]; then
+    echo "-A ${C} -p tcp -m multiport --dports ${FWD_PORTS} -j DNAT --to-destination ${FR_ADDR}"
+    echo "-A ${C} -p udp -m multiport --dports ${FWD_PORTS} -j DNAT --to-destination ${FR_ADDR}"
+  else
+    echo "-A ${C} -p tcp -j DNAT --to-destination ${FR_ADDR}"
+    echo "-A ${C} -p udp -j DNAT --to-destination ${FR_ADDR}"
+  fi
+}
+
+write_iran_cfg() {
+  local NIC=$1 C="$DNAT_CHAIN" fw
+  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
+  fw=$(iran_rule_specs | sed 's/^/PostUp = iptables -t nat /')
+  { common_iface_block
+    cat <<EOF
+PostUp = sysctl -qw net.ipv4.ip_forward=1
+PostUp = iptables -t nat -N ${C} 2>/dev/null || true
+PostUp = iptables -t nat -F ${C}
+PostUp = iptables -t nat -C PREROUTING -i ${NIC} -j ${C} 2>/dev/null || iptables -t nat -I PREROUTING 1 -i ${NIC} -j ${C}
+PostUp = iptables -t nat -A ${C} -p udp -m multiport --dports ${PORTS:-$AWG_PORT} -j RETURN
+${fw}
+PostUp = iptables -t nat -C POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR} 2>/dev/null || iptables -t nat -A POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR}
+PostUp = iptables -C FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i ${NIC} -o %i -j ACCEPT
+PostUp = iptables -C FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o ${NIC} -j ACCEPT
+PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true
+PostUp = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --sync || true
+PreDown = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --drain %i || true
+PostDown = iptables -t nat -D PREROUTING -i ${NIC} -j ${C} 2>/dev/null || true
+PostDown = iptables -t nat -F ${C} 2>/dev/null || true
+PostDown = iptables -t nat -X ${C} 2>/dev/null || true
+PostDown = iptables -t nat -D POSTROUTING -o %i -j SNAT --to-source ${IR_ADDR} 2>/dev/null || true
+PostDown = iptables -D FORWARD -i ${NIC} -o %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -D FORWARD -i %i -o ${NIC} -j ACCEPT 2>/dev/null || true
+PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+
+[Peer]
+PublicKey = ${FR_PUB}
+PresharedKey = ${PSK}
+AllowedIPs = ${FR_ADDR}/32
+Endpoint = ${FOREIGN_IP}:${AWG_PORT}
+PersistentKeepalive = 25
+EOF
+  } > "$CFG"
+  chmod 600 "$CFG"
+}
+
+write_foreign_cfg() {
+  local NIC=$1
+  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
+  { common_iface_block
+    cat <<EOF
+PostUp = sysctl -qw net.ipv4.ip_forward=1
+PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -j ACCEPT
+PostUp = iptables -C FORWARD -o %i -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o %i -j ACCEPT
+PostUp = iptables -t nat -C POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE
+PostUp = iptables -t mangle -C FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true
+PostDown = iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -D FORWARD -o %i -j ACCEPT 2>/dev/null || true
+PostDown = iptables -t nat -D POSTROUTING -s ${IR_ADDR}/32 -o ${NIC} -j MASQUERADE 2>/dev/null || true
+PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+EOF
+    if [[ -n "${IR_PUB:-}" ]]; then
+      cat <<EOF
+
+[Peer]
+PublicKey = ${IR_PUB}
+PresharedKey = ${PSK}
+AllowedIPs = ${IR_ADDR}/32
+PersistentKeepalive = 25
+EOF
+    fi
+  } > "$CFG"
+  chmod 600 "$CFG"
+}
+
+have_systemd_unit() {
+  [[ -d /run/systemd/system ]] || return 1
+  [[ -f /usr/lib/systemd/system/awg-quick@.service || -f /lib/systemd/system/awg-quick@.service ]]
+}
+
+# Idempotent: safe to call for first start AND for a full restart.
+# When systemd is available the interface is ALWAYS owned by the unit, so
+# `systemctl restart` (watchdog) and `systemctl is-active` (diagnostics) stay truthful.
+bring_up() {
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+
+  if have_systemd_unit; then
+    mkdir -p "/etc/systemd/system/awg-quick@${IFACE}.service.d"
+    cat > "/etc/systemd/system/awg-quick@${IFACE}.service.d/override.conf" <<'EOF'
+[Service]
+EnvironmentFile=-/etc/default/amneziawg
+Restart=on-failure
+RestartSec=5
+EOF
+    systemctl daemon-reload
+    # clear any leftover (unit state or an interface created outside systemd)
+    systemctl stop "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+    awg-quick down "$IFACE" >/dev/null 2>&1 || true
+    ip link del "$IFACE" >/dev/null 2>&1 || true
+
+    systemctl enable "awg-quick@${IFACE}" >/dev/null 2>&1 && ok "Enabled on boot."
+    if systemctl restart "awg-quick@${IFACE}" && ip link show "$IFACE" >/dev/null 2>&1; then
+      ok "Interface ${IFACE} is up (managed by systemd)."
+      return 0
+    fi
+
+    warn "systemd failed to start awg-quick@${IFACE}:"
+    journalctl -u "awg-quick@${IFACE}" -n 8 --no-pager 2>/dev/null || true
+    warn "Falling back to a direct start (diagnostics will show systemd as inactive)."
+    systemctl stop "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+  fi
+
+  # no systemd (or unit failed): direct start
+  awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  ip link del "$IFACE" >/dev/null 2>&1 || true
+  awg-quick up "$IFACE" || die "awg-quick failed to start ${IFACE}."
+  ok "Interface ${IFACE} is up."
+}
+
+# NAT servers keep one conntrack entry per flow; the default table is small and
+# silently drops packets when full. Scaled by RAM, never lowers an existing value.
+conntrack_tuning() {
+  modprobe nf_conntrack >/dev/null 2>&1 || true
+  if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+    warn "nf_conntrack not available here - skipping conntrack tuning."
+    return 0
+  fi
+  local kb max cur hs
+  kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+  if   (( kb < 1048576 )); then max=131072
+  elif (( kb < 2097152 )); then max=262144
+  elif (( kb < 4194304 )); then max=524288
+  else max=1048576; fi
+  cur=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+  (( cur > max )) && max=$cur
+  hs=$((max / 4))
+
+  # load the module before systemd-sysctl runs at boot, otherwise the keys don't exist yet
+  echo "nf_conntrack" > /etc/modules-load.d/nf_conntrack.conf
+  echo "options nf_conntrack hashsize=${hs}" > /etc/modprobe.d/awg-nf_conntrack.conf
+  cat > /etc/sysctl.d/99-awg-conntrack.conf <<EOF
+net.netfilter.nf_conntrack_max=${max}
+net.netfilter.nf_conntrack_tcp_timeout_established=3600
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait=60
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait=60
+EOF
+  [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$hs" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
+  if sysctl -q -p /etc/sysctl.d/99-awg-conntrack.conf >/dev/null 2>&1; then
+    ok "conntrack table: max=${max}, established timeout 1h."
+  else
+    warn "Could not apply conntrack settings (container? the host controls them)."
+  fi
+}
+
+sysctl_tuning() {
+  cat > /etc/sysctl.d/99-awg.conf <<'EOF'
+net.ipv4.ip_forward=1
+net.ipv4.conf.all.rp_filter=2
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_mtu_probing=1
+# UDP buffers (prevents packet loss under high load)
+net.core.rmem_max=33554432
+net.core.wmem_max=33554432
+net.core.rmem_default=262144
+net.core.wmem_default=262144
+net.core.netdev_max_backlog=16384
+net.core.rps_sock_flow_entries=32768
+EOF
+  local k v
+  for k in netdev_budget=600 netdev_budget_usecs=8000; do
+    v=${k%%=*}
+    [[ -e "/proc/sys/net/core/${v}" ]] && echo "net.core.${k}" >> /etc/sysctl.d/99-awg.conf
+  done
+  sysctl -q --system >/dev/null 2>&1 || true
+  conntrack_tuning
+}
+
+# ---------- RPS tuning (Iran + foreign) ----------
+# Spreads receive-side processing of the tunnel interfaces (awg*) over all CPUs.
+# The main NIC gets RPS only if it has a single RX queue (NIC_RPS=auto).
+RPS_CONF="/etc/default/awg-rps"
+RPS_POSTUP='PostUp = [ -x /usr/local/bin/awg-rps.sh ] && /usr/local/bin/awg-rps.sh --iface %i || true'
+
+cpu_mask() { # N cpus -> hex mask in /sys format (comma-separated 32-bit words)
+  local n=$1 rem full out="" i
+  rem=$(( n % 32 )); full=$(( n / 32 ))
+  (( rem > 0 )) && out=$(printf '%x' $(( (1 << rem) - 1 )))
+  for (( i = 0; i < full; i++ )); do out="${out:+${out},}ffffffff"; done
+  echo "$out"
+}
+
+rps_status() {
+  local d m on=0 out=""
+  for d in /sys/class/net/awg[0-9]* "/sys/class/net/$(main_iface)"; do
+    [[ -r "$d/queues/rx-0/rps_cpus" ]] || continue
+    m=$(cat "$d/queues/rx-0/rps_cpus")
+    [[ -n "${m//[0,]/}" ]] && on=1
+    out="${out:+${out} }${d##*/}=${m}"
+  done
+  if [[ -z "$out" ]]; then echo "n/a"
+  elif (( on )); then echo "on (${out})"
+  else echo "off (${out})"; fi
+}
+
+install_rps() {
+  local cpus nic nq; cpus=$(nproc --all 2>/dev/null || nproc)
+  if (( cpus < 2 )); then
+    warn "Only one CPU core - RPS is pointless here, skipping."
+    return 0
+  fi
+  {
+    echo '#!/usr/bin/env bash'
+    declare -f main_iface cpu_mask
+    cat <<'EOF'
+# awg-rps.sh [--off | --iface NAME]
+SYS=${AWG_SYS:-/sys/class/net}
+NIC_RPS=auto   # auto | on | off
+[[ -r /etc/default/awg-rps ]] && . /etc/default/awg-rps
+cpus=$(nproc --all 2>/dev/null || nproc)
+mask=$(cpu_mask "$cpus")
+flow=32768
+done_q=0
+
+set_rps() { # DEV MASK
+  local q per=0 queues=("$SYS/$1"/queues/rx-*)
+  [[ -n "${2//[0,]/}" ]] && per=$(( flow / ${#queues[@]} ))
+  for q in "${queues[@]}"; do
+    [[ -w "$q/rps_cpus" ]] || continue
+    echo "$2" > "$q/rps_cpus" 2>/dev/null && done_q=$((done_q + 1))
+    [[ -w "$q/rps_flow_cnt" ]] && echo "$per" > "$q/rps_flow_cnt" 2>/dev/null
+  done
+  echo "RPS $1: mask=$2"
+}
+
+if [[ "${1:-}" == "--off" ]]; then
+  sysctl -qw net.core.rps_sock_flow_entries=0 2>/dev/null
+else
+  sysctl -qw net.core.rps_sock_flow_entries="$flow" 2>/dev/null
+fi
+
+if [[ "${1:-}" == "--iface" ]]; then
+  set_rps "${2:?interface name}" "$mask"
+  (( done_q > 0 )); exit
+fi
+
+for d in "$SYS"/awg[0-9]*; do
+  [[ -d "$d" ]] || continue
+  if [[ "${1:-}" == "--off" ]]; then set_rps "${d##*/}" 0; else set_rps "${d##*/}" "$mask"; fi
+done
+
+tune_nic() { # every step is optional: unsupported drivers are skipped
+  command -v ethtool >/dev/null 2>&1 || return 0
+  local mr mt cr ct args=()
+  # hash UDP on ports too, so parallel tunnels can use different RX queues
+  if ethtool -N "$1" rx-flow-hash udp4 sdfn >/dev/null 2>&1 \
+     || ethtool -n "$1" rx-flow-hash udp4 2>/dev/null | grep -q 'bytes 0 & 1'; then
+    echo "NIC $1: UDP RSS uses IP+port"
+  else
+    echo "NIC $1: UDP RSS by port is NOT supported (parallel tunnels may share one queue; try NIC_RPS=on)"
+  fi
+  read -r mr mt cr ct < <(ethtool -g "$1" 2>/dev/null | awk '/^Pre-set/{s=1} /^Current/{s=2} /^RX:/{r[s]=$2} /^TX:/{t[s]=$2} END{print r[1]+0, t[1]+0, r[2]+0, t[2]+0}')
+  (( ${mr:-0} > 4096 )) && mr=4096
+  (( ${mt:-0} > 4096 )) && mt=4096
+  (( ${cr:-0} < ${mr:-0} )) && args+=(rx "$mr")
+  (( ${ct:-0} < ${mt:-0} )) && args+=(tx "$mt")
+  if (( ${#args[@]} )); then # may reset the link for a moment
+    ethtool -G "$1" "${args[@]}" >/dev/null 2>&1 && echo "NIC $1: ring ${args[*]}"
+  fi
+  ethtool -K "$1" rx-udp-gro-forwarding on >/dev/null 2>&1
+  ethtool -K "$1" rx-gro-list off >/dev/null 2>&1
+  if ethtool -k "$1" 2>/dev/null | grep -q '^rx-udp-gro-forwarding: on'; then
+    echo "NIC $1: UDP GRO forwarding is on"
+  else
+    echo "NIC $1: UDP GRO forwarding is NOT supported / still off"
+  fi
+  return 0
+}
+
+nic=$(main_iface)
+if [[ -n "$nic" && -d "$SYS/$nic/queues" ]]; then
+  [[ "${1:-}" == "--off" ]] || tune_nic "$nic"
+  queues=("$SYS/$nic"/queues/rx-*)
+  nic_mask=0
+  if [[ "${1:-}" != "--off" ]]; then
+    if [[ "$NIC_RPS" == "on" ]] || { [[ "$NIC_RPS" == "auto" ]] && (( ${#queues[@]} == 1 )); }; then
+      nic_mask=$mask
+    fi
+  fi
+  set_rps "$nic" "$nic_mask"
+fi
+(( done_q > 0 ))
+EOF
+  } > "$RPS_BIN"
+  chmod 755 "$RPS_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$RPS_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG RPS tuning (spread RX load over all CPUs)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${RPS_BIN}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$RPS_CRON"
+    systemctl daemon-reload
+    systemctl enable awg-rps.service >/dev/null 2>&1 || true
+  else
+    echo "@reboot root ${RPS_BIN}" > "$RPS_CRON"
+    chmod 644 "$RPS_CRON"
+  fi
+
+  command -v ethtool >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ethtool >/dev/null 2>&1 \
+    || warn "ethtool could not be installed; NIC tuning skipped."
+
+  if "$RPS_BIN"; then
+    ok "RPS enabled (persistent across reboots and tunnel restarts)."
+  else
+    warn "RPS could not be applied (no interface yet, or /sys is read-only)."
+  fi
+
+  nic=$(main_iface); nq=$(ls -d "/sys/class/net/${nic}/queues/rx-"* 2>/dev/null | wc -l)
+  if (( nq >= 2 )) && [[ -d /run/systemd/system ]]; then
+    systemctl cat irqbalance.service >/dev/null 2>&1 \
+      || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq irqbalance >/dev/null 2>&1
+    if systemctl enable --now irqbalance >/dev/null 2>&1; then
+      ok "irqbalance is active (${nic} has ${nq} RX queues)."
+    else
+      warn "irqbalance could not be installed/started."
+    fi
+  fi
+}
+
+# Adds the PostUp line to existing configs (no reinstall, no restart).
+add_rps_postup() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"
+      [[ -f "$CFG" ]] || exit 0
+      grep -qF 'awg-rps.sh --iface' "$CFG" && exit 0
+      exec 9>"$LOCK"
+      flock -w 60 9 || exit 1
+      umask 077
+      awk -v L="$RPS_POSTUP" '{print} /^\[Interface\]/{print L}' "$CFG" > "${CFG}.new" \
+        && grep -qF 'awg-rps.sh --iface' "${CFG}.new" && mv "${CFG}.new" "$CFG"
+    ) || warn "Could not add the RPS PostUp line to ${x}."
+  done
+}
+
+remove_rps() {
+  [[ -e "$RPS_BIN" || -e "$RPS_UNIT" || -e "$RPS_CRON" ]] || return 0
+  [[ -x "$RPS_BIN" ]] && "$RPS_BIN" --off >/dev/null 2>&1
+  systemctl disable awg-rps.service >/dev/null 2>&1 || true
+  rm -f "$RPS_UNIT" "$RPS_CRON" "$RPS_BIN" "$RPS_CONF"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+rps_menu() {
+  local a n
+  echo "RPS status: $(rps_status)"
+  read -rp "[e]nable / [d]isable / Enter to cancel: " a
+  case "${a,,}" in
+    e*) read -rp "RPS on main NIC: auto / on / off [auto]: " n
+        case "${n,,}" in on|off) n=${n,,} ;; *) n=auto ;; esac
+        echo "NIC_RPS=${n}" > "$RPS_CONF"
+        sysctl_tuning     # also applies the new conntrack timeouts
+        install_rps
+        [[ -x "$RPS_BIN" ]] && add_rps_postup
+        upgrade_existing ;;
+    d*) remove_rps; ok "RPS disabled." ;;
+    *)  info "No change." ;;
+  esac
+}
+
+# ---------- S4 padding (added to every DATA packet) ----------
+ask_s4() { # sets S4_MODE
+  local a
+  echo "S4 padding: 1) normal 10-30 bytes   2) low 4-8 (busy servers)   3) off"
+  read -rp "Choice [1]: " a
+  case "$a" in 2) S4_MODE=low ;; 3) S4_MODE=off ;; *) S4_MODE=normal ;; esac
+}
+
+set_s4() { # change S4 on an existing tunnel; the value MUST match on both sides
+  local new role
+  pick_existing_iface
+  role=$(meta_get ROLE)
+  grep -Eq '^S[34] *=' "$CFG" || die "${IFACE} runs without S3/S4; nothing to change."
+  echo "Current S4: $(awk '/^S4 /{print $3}' "$CFG") (empty = off)"
+  read -rp "New S4 (0 = off, max 32; use the SAME number on both servers): " new
+  is_num "$new" && (( new <= 32 )) || die "Invalid value."
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  sed -i '/^S4 *=/d' "$CFG"
+  (( new > 0 )) && sed -i "/^S2 *=/a S4 = ${new}" "$CFG"
+  exec 9>&-
+  if [[ "$role" == "foreign" ]]; then # keep the stored token in sync
+    decode_token "$(meta_get TOKEN)"
+    S4=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    MTU=${MTU:-$(meta_get MTU)}
+    meta_set TOKEN "$(encode_token)"
+  fi
+  bring_up
+  warn "The tunnel stays down until the OTHER server has S4=${new} too."
+}
+
+# ---------- apply v4.9 changes to already-configured tunnels ----------
+upgrade_existing() {
+  local x
+  for x in $(list_ifaces); do
+    (
+      set_iface "$x"; idx=$(meta_get IDX); set_subnet "${idx:-0}"
+      [[ -f "$CFG" ]] || exit 0
+      exec 9>"$LOCK"
+      flock -w 60 9 || { warn "${x} is busy (rotation/watchdog); run the upgrade again."; exit 1; }
+      if [[ "$(meta_get ROLE)" == "iran" ]]; then
+        sed -i "s/-o %i -j MASQUERADE/-o %i -j SNAT --to-source ${IR_ADDR}/g" "$CFG"
+        if iptables -t nat -C POSTROUTING -o "$x" -j MASQUERADE 2>/dev/null; then
+          iptables -t nat -A POSTROUTING -o "$x" -j SNAT --to-source "$IR_ADDR" \
+            && iptables -t nat -D POSTROUTING -o "$x" -j MASQUERADE
+        fi
+        if ! grep -qF 'awg-lb.sh --drain' "$CFG"; then
+          umask 077
+          awk '/^PostDown/ && !done {
+                 print "PostUp = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --sync || true"
+                 print "PreDown = [ -x /usr/local/bin/awg-lb.sh ] && /usr/local/bin/awg-lb.sh --drain %i || true"
+                 done=1 } {print}' "$CFG" > "${CFG}.new" && mv "${CFG}.new" "$CFG"
+        fi
+      fi
+      chmod 600 "$CFG"
+      exec 9>&-
+      PORTS=$(meta_get PORTS)
+      if [[ -n "$PORTS" ]]; then
+        install_rotation >/dev/null
+        systemctl restart "awg-rotate@${x}" >/dev/null 2>&1 || true
+      fi
+    )
+  done
+}
+
+# ---------- multi-tunnel load balancing (Iran) ----------
+LB_CONF="${CFG_DIR}/lb.conf"
+LB_BIN="/usr/local/bin/awg-lb.sh"
+LB_UNIT="/etc/systemd/system/awg-lb.service"
+
+write_lb_bin() {
+  cat > "$LB_BIN" <<'EOF'
+#!/usr/bin/env bash
+# awg-lb.sh --sync | --drain IFACE | --loop
+CFG_DIR=${AWG_CFG_DIR:-/etc/amnezia/amneziawg}
+RUN=${AWG_LB_RUN:-/run/awg-lb}
+CHAIN=AWG_LB
+mkdir -p "$RUN"
+[[ -r "$CFG_DIR/lb.conf" ]] || exit 0
+. "$CFG_DIR/lb.conf"
+meta() { sed -n "s/^$2=//p" "$CFG_DIR/$1.meta" 2>/dev/null | head -n1; }
+alive() { ip link show "$1" >/dev/null 2>&1; }
+
+sync_rules() (
+  flock -w 10 8 || exit 1
+  read -r first _ <<< "$LB_IFACES"
+  nic=$(meta "$first" NIC); keep=$(meta "$first" KEEP_TCP_PORTS)
+  match=""
+  [[ "$(meta "$first" FWD_MODE)" == "selective" ]] && match="-m multiport --dports $(meta "$first" FWD_PORTS)"
+  [[ -n "$nic" && -n "$keep" ]] || exit 1
+  members=()
+  for x in $LB_IFACES; do alive "$x" && [[ ! -e "$RUN/$x.down" ]] && members+=("$x"); done
+  if (( ! ${#members[@]} )); then for x in $LB_IFACES; do alive "$x" && members+=("$x"); done; fi
+  (( ${#members[@]} )) || read -ra members <<< "$LB_IFACES"
+  n=${#members[@]}
+  rules=$(
+    echo "*nat"; echo ":$CHAIN - [0:0]"; echo "-F $CHAIN"
+    for f in "$CFG_DIR"/*.meta; do
+      x=$(basename "$f" .meta); [[ "$(meta "$x" ROLE)" == "iran" ]] || continue
+      pool=$(meta "$x" PORTS); pool=${pool:-$(meta "$x" PORT)}
+      [[ -n "$pool" ]] || continue
+      echo "-A $CHAIN -p udp -m multiport --dports $pool -j RETURN"
+    done
+    echo "-A $CHAIN -p tcp -m multiport --dports $keep -j RETURN"
+    for proto in tcp udp; do
+      for (( i = 0; i < n; i++ )); do
+        stat=""
+        (( n - i > 1 )) && stat="-m statistic --mode nth --every $((n - i)) --packet 0"
+        idx=$(meta "${members[i]}" IDX)
+        echo "-A $CHAIN -p $proto $match $stat -j DNAT --to-destination 10.0.${idx:-0}.1"
+      done
+    done
+    echo "COMMIT"
+  )
+  if [[ "$rules" != "$(cat "$RUN/applied" 2>/dev/null)" ]] || ! iptables -t nat -L "$CHAIN" -n >/dev/null 2>&1; then
+    iptables-restore --noflush <<< "$rules" || exit 1
+    printf '%s\n' "$rules" > "$RUN/applied"
+    logger -t awg-lb "active tunnels: ${members[*]}" 2>/dev/null
+  fi
+  # the LB jump must stay above the per-tunnel chains
+  if [[ "$(iptables -t nat -S PREROUTING | grep -m1 '^-A')" != "-A PREROUTING -i $nic -j $CHAIN" ]]; then
+    while iptables -t nat -D PREROUTING -i "$nic" -j "$CHAIN" 2>/dev/null; do :; done
+    iptables -t nat -I PREROUTING 1 -i "$nic" -j "$CHAIN"
+  fi
+) 8>"$RUN/lock"
+
+case "${1:-}" in
+  --sync) sync_rules ;;
+  --drain)
+    [[ " $LB_IFACES " == *" ${2:-x} "* ]] || exit 0
+    date +%s > "$RUN/$2.down"; sync_rules ;;
+  --loop)
+    declare -A good bad
+    while [[ -r "$CFG_DIR/lb.conf" ]]; do
+      . "$CFG_DIR/lb.conf"
+      for x in $LB_IFACES; do
+        since=$(cat "$RUN/$x.down" 2>/dev/null || echo 0)
+        (( $(date +%s) - since < 5 )) && good[$x]=0
+        peer=$(meta "$x" PEER_ADDR)
+        if alive "$x" && ping -c1 -W1 -I "$x" "$peer" >/dev/null 2>&1; then
+          bad[$x]=0; good[$x]=$(( ${good[$x]:-0} + 1 ))
+          (( good[$x] >= 2 )) && rm -f "$RUN/$x.down"
+        else
+          good[$x]=0; bad[$x]=$(( ${bad[$x]:-0} + 1 ))
+          (( bad[$x] >= 3 )) && [[ ! -e "$RUN/$x.down" ]] && date +%s > "$RUN/$x.down"
+          # Never force-delete tracked flows in a health check.
+          :  # let the kernel expire existing tracked flows naturally
+        fi
+      done
+      sync_rules
+      sleep 3
+    done ;;
+  *) echo "usage: awg-lb.sh --sync | --drain IFACE | --loop"; exit 1 ;;
+esac
+EOF
+  chmod 755 "$LB_BIN"
+}
+
+lb_remove() {
+  local nic
+  systemctl disable --now awg-lb >/dev/null 2>&1 || true
+  nic=$(main_iface)
+  rm -f "$LB_CONF" "$LB_BIN" "$LB_UNIT"
+  while iptables -t nat -D PREROUTING -i "$nic" -j AWG_LB 2>/dev/null; do :; done
+  iptables -t nat -F AWG_LB 2>/dev/null; iptables -t nat -X AWG_LB 2>/dev/null
+  rm -rf /run/awg-lb
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+lb_enable() {
+  local x pick host first_host="" n=0
+  local -a all=()
+  [[ -d /run/systemd/system ]] || die "Load balancing needs systemd."
+  for x in $(list_ifaces); do
+    [[ "$(meta_of "${CFG_DIR}/${x}.meta" ROLE)" == "iran" ]] && all+=("$x")
+  done
+  (( ${#all[@]} >= 2 )) || die "Create at least two tunnels to the same foreign server first."
+  read -rp "Tunnels to balance [${all[*]}]: " pick
+  pick=${pick:-${all[*]}}
+  for x in $pick; do
+    [[ " ${all[*]} " == *" $x "* ]] || die "'${x}' is not an Iran tunnel here."
+    host=$(sed -n 's/^Endpoint = \(.*\):[0-9]*$/\1/p' "${CFG_DIR}/${x}.conf")
+    first_host=${first_host:-$host}
+    [[ "$host" == "$first_host" ]] || die "All tunnels must go to the SAME foreign server."
+    n=$((n + 1))
+  done
+  (( n >= 2 && n <= 8 )) || die "Choose 2 to 8 tunnels."
+  command -v conntrack >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq conntrack >/dev/null 2>&1 \
+    || warn "conntrack tool not installed: connections of a dead tunnel expire by themselves."
+  upgrade_existing
+  echo "LB_IFACES=\"$(echo $pick)\"" > "$LB_CONF"; chmod 600 "$LB_CONF"
+  write_lb_bin
+  cat > "$LB_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG load balancer and health check
+After=network-online.target
+
+[Service]
+ExecStart=${LB_BIN} --loop
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  rm -rf /run/awg-lb
+  systemctl daemon-reload
+  systemctl enable awg-lb >/dev/null 2>&1
+  systemctl restart awg-lb
+  sleep 2
+  if iptables -t nat -L AWG_LB -n >/dev/null 2>&1; then
+    ok "Load balancing active over: $(echo $pick)"
+    warn "KEEP / forward settings are taken from $(echo $pick | cut -d' ' -f1) (change them with option 9)."
+    warn "On the FOREIGN server, any rule or service bound to awg0 / 10.0.0.1 must also cover the other tunnels."
+  else
+    err "AWG_LB chain was not created. Check: journalctl -u awg-lb"
+  fi
+}
+
+lb_menu() {
+  local a
+  read -rp "Load balance: [e]nable / [d]isable / [s]tatus: " a
+  case "${a,,}" in
+    e*) lb_enable ;;
+    d*) lb_remove; ok "Load balancing disabled." ;;
+    s*) [[ -f "$LB_CONF" ]] || { info "Not enabled."; return 0; }
+        cat "$LB_CONF"
+        echo "Drained: $(ls /run/awg-lb/*.down 2>/dev/null | xargs -rn1 basename | tr '\n' ' ')"
+        iptables -t nat -L AWG_LB -n -v ;;
+    *)  info "No change." ;;
+  esac
+}
+
+# ---------- MTU of an existing tunnel ----------
+set_mtu() {
+  local new
+  pick_existing_iface
+  echo "Current MTU: $(meta_get MTU)"
+  read -rp "New MTU (576-1420; use the SAME value on both servers): " new
+  valid_mtu "$new" && (( new <= 1420 )) || die "Invalid MTU."
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  sed -i "s/^MTU *=.*/MTU = ${new}/" "$CFG"
+  meta_set MTU "$new"
+  exec 9>&-
+  ip link set dev "$IFACE" mtu "$new" 2>/dev/null && ok "Applied live (no restart)."
+  if [[ "$(meta_get ROLE)" == "foreign" ]]; then # keep the stored token in sync
+    decode_token "$(meta_get TOKEN)"
+    MTU=$new; PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    meta_set TOKEN "$(encode_token)"
+  fi
+  ok "MTU of ${IFACE} is ${new}. Set the same on the other server."
+}
+
+# ---------- UFW (foreign) ----------
+# Opens the single port, or ALL pool ports when rotation is enabled.
+ufw_open() {
+  UFW_PORTS=""
+  command -v ufw >/dev/null 2>&1 || return 0
+  ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  local list=${PORTS:-$AWG_PORT} p
+  for p in ${list//,/ }; do
+    if ufw allow "${p}/udp" >/dev/null 2>&1; then
+      UFW_PORTS="${UFW_PORTS:+${UFW_PORTS},}${p}"
+    else
+      warn "UFW: adding ${p}/udp failed. Run: ufw allow ${p}/udp"
+    fi
+  done
+  [[ -n "$UFW_PORTS" ]] && ok "UFW is active: allowed UDP ${UFW_PORTS}."
+}
+
+# ---------- watchdog (Iran) ----------
+other_tunnels() { # true if another tunnel is configured besides $IFACE
+  local f n=0
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" && "$f" != "$META" ]] && n=$((n + 1))
+  done
+  (( n > 0 ))
+}
+
+install_watchdog() {
+  {
+    echo '#!/usr/bin/env bash'
+    cat <<'EOF'
+IFACE="${1:?usage: awg-watchdog.sh IFACE [--once]}"; shift
+META="/etc/amnezia/amneziawg/${IFACE}.meta"
+TARGET=$(sed -n 's/^PEER_ADDR=//p' "$META" 2>/dev/null | head -n1)
+[[ -n "$TARGET" ]] || exit 1
+LOCK="/run/awg-rotate-${IFACE}.lock"
+LAST="/run/awg-rotate-${IFACE}.last"
+EOF
+    cat <<'EOF'
+# Pings the foreign side through the tunnel; restarts the interface after
+# 3 consecutive failures.  Modes:  (default) loop forever | --once (cron)
+# Failures are ignored while a port rotation is running / just finished.
+MAX_FAILS=3
+INTERVAL=20
+COOLDOWN=30
+GRACE=180
+
+check() { ping -c1 -W3 -I "$IFACE" "$TARGET" >/dev/null 2>&1; }
+
+in_rotation() {
+  if [[ -e "$LOCK" ]] && ! flock -n "$LOCK" true 2>/dev/null; then return 0; fi
+  local last=0
+  [[ -f "$LAST" ]] && last=$(cat "$LAST" 2>/dev/null || echo 0)
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  (( $(date +%s) - last < GRACE ))
+}
+
+restart_tunnel() {
+  (
+    flock -w 120 9 || exit 1
+    logger -t awg-watchdog "${IFACE}: tunnel to ${TARGET} is down -> restarting"
+    set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+    if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
+      systemctl restart "awg-quick@${IFACE}"
+    else
+      awg-quick down "$IFACE" >/dev/null 2>&1 || true
+      ip link del "$IFACE" >/dev/null 2>&1 || true
+      awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+    fi
+  ) 9>"$LOCK"
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  in_rotation && exit 0
+  for _ in $(seq 1 "$MAX_FAILS"); do
+    check && exit 0
+    sleep 5
+  done
+  restart_tunnel
+  exit 0
+fi
+
+fails=0
+while true; do
+  if in_rotation; then
+    fails=0
+  elif check; then
+    fails=0
+  else
+    fails=$((fails + 1))
+    if (( fails >= MAX_FAILS )); then
+      restart_tunnel
+      fails=0
+      sleep "$COOLDOWN"
+    fi
+  fi
+  sleep "$INTERVAL"
+done
+EOF
+  } > "$WATCHDOG_BIN"
+  chmod 755 "$WATCHDOG_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$WATCHDOG_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG tunnel watchdog (%i)
+After=network-online.target awg-quick@%i.service
+
+[Service]
+ExecStart=${WATCHDOG_BIN} %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$WATCHDOG_CRON"
+    systemctl daemon-reload
+    systemctl enable --now "awg-watchdog@${IFACE}" >/dev/null 2>&1 && ok "Watchdog enabled for ${IFACE} (3 failed pings -> restart)."
+  else
+    echo "*/2 * * * * root ${WATCHDOG_BIN} ${IFACE} --once" > "$WATCHDOG_CRON"
+    chmod 644 "$WATCHDOG_CRON"
+    ok "Watchdog installed via cron (every 2 min)."
+  fi
+}
+
+remove_watchdog() {
+  systemctl disable --now "awg-watchdog@${IFACE}" >/dev/null 2>&1 || true
+  rm -f "$WATCHDOG_CRON"
+  other_tunnels || rm -f "$WATCHDOG_UNIT" "$WATCHDOG_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# ---------- rotation service (both servers) ----------
+install_rotation() {
+  [[ -n "${PORTS:-}" ]] || return 0
+  {
+    echo '#!/usr/bin/env bash'
+    cat <<'EOF'
+IFACE="${1:?usage: awg-rotate.sh IFACE [--once|--print]}"; shift
+CFG="/etc/amnezia/amneziawg/${IFACE}.conf"
+META="/etc/amnezia/amneziawg/${IFACE}.meta"
+LOCK="/run/awg-rotate-${IFACE}.lock"
+LAST="/run/awg-rotate-${IFACE}.last"
+EOF
+    declare -f rot_port
+    cat <<'EOF'
+# Idempotent: computes today's port, and if the config differs, rewrites it and
+# restarts the tunnel. Safe against missed runs, reboots and downtime.
+# Modes: (default) loop every 20s | --once (cron / emergency) | --print
+
+meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
+load_meta() {
+  PORTS=$(meta_get PORTS); PSK=$(meta_get PSK); ROLE=$(meta_get ROLE)
+  ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+}
+load_meta
+cur_port() { awk -F' *= *' '/^ListenPort/{print $2; exit}' "$CFG" 2>/dev/null; }
+
+if [[ "${1:-}" == "--print" ]]; then
+  now=$(date -u +%s)
+  left=$(( 86400 - ( (now - 9000) % 86400 ) ))
+  printf 'Pool           : %s\n' "$PORTS"
+  printf 'Emergency shift: %s\n' "$ROT_OFFSET"
+  printf 'Port today     : %s\n' "$(rot_port 0)"
+  printf 'Port tomorrow  : %s\n' "$(rot_port 1)"
+  printf 'Configured port: %s\n' "$(cur_port)"
+  printf 'Next change    : in %dh %02dm (06:00 Iran time)\n' $((left / 3600)) $(( (left % 3600) / 60 ))
+  exit 0
+fi
+
+rotate_once() {
+  load_meta   # re-read: ROT_OFFSET can change at runtime (emergency switch)
+  [[ -n "$PORTS" && -n "$PSK" && -f "$CFG" ]] || return 0
+  local new cur
+  new=$(rot_port 0)
+  [[ "$new" =~ ^[0-9]+$ ]] || return 0
+  cur=$(cur_port)
+  # done only if the port matches AND the tunnel is really up
+  # (a failed restart must be retried on the next loop)
+  [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1 && return 0
+
+  if [[ "${1:-}" == "stagger" && "$new" != "$cur" ]]; then
+    local idx; idx=$(meta_get IDX); sleep $(( ${idx:-0} % 8 * 45 ))
+  fi
+
+  exec 9>"$LOCK"
+  flock -w 120 9 || { exec 9>&-; return 1; }
+  # re-check under the lock: the watchdog/another run may have fixed it meanwhile
+  load_meta; new=$(rot_port 0); cur=$(cur_port)
+  if [[ "$new" == "$cur" ]] && ip link show "$IFACE" >/dev/null 2>&1; then
+    exec 9>&-; return 0
+  fi
+  if [[ "$new" == "$cur" ]]; then
+    logger -t awg-rotate "${IFACE}: down on port ${new} -> bringing it up"
+  else
+    logger -t awg-rotate "${IFACE}: port ${cur} -> ${new}"
+  fi
+
+  sed -i -E "s/^ListenPort = .*/ListenPort = ${new}/" "$CFG"
+  if [[ "$ROLE" == "iran" ]]; then
+    sed -i -E "s/^(Endpoint = .*):[0-9]+$/\1:${new}/" "$CFG"
+  fi
+  sed -i -E "s/^PORT=.*/PORT=${new}/" "$META"
+  date +%s > "$LAST"
+
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+  if systemctl is-enabled --quiet "awg-quick@${IFACE}" 2>/dev/null; then
+    systemctl restart "awg-quick@${IFACE}"
+  else
+    awg-quick down "$IFACE" >/dev/null 2>&1 || true
+    ip link del "$IFACE" >/dev/null 2>&1 || true
+    awg-quick up "$IFACE" 9>&-   # daemon (amneziawg-go) must not inherit the lock FD
+  fi
+  ip link show "$IFACE" >/dev/null 2>&1 \
+    && logger -t awg-rotate "${IFACE}: tunnel restarted on port ${new}" \
+    || logger -t awg-rotate "${IFACE}: ERROR - did not come up on port ${new}"
+  exec 9>&-
+}
+
+if [[ "${1:-}" == "--once" ]]; then
+  rotate_once
+  exit 0
+fi
+
+while true; do
+  rotate_once stagger
+  sleep 20
+done
+EOF
+  } > "$ROTATE_BIN"
+  chmod 755 "$ROTATE_BIN"
+
+  if [[ -d /run/systemd/system ]]; then
+    cat > "$ROTATE_UNIT" <<EOF
+[Unit]
+Description=AmneziaWG daily port rotation (%i, 06:00 Iran time)
+After=network-online.target awg-quick@%i.service
+
+[Service]
+ExecStart=${ROTATE_BIN} %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    rm -f "$ROTATE_CRON"
+    systemctl daemon-reload
+    systemctl enable --now "awg-rotate@${IFACE}" >/dev/null 2>&1 && ok "Port rotation enabled for ${IFACE} (switch at 06:00 Iran time)."
+  else
+    echo "* * * * * root ${ROTATE_BIN} ${IFACE} --once" > "$ROTATE_CRON"
+    chmod 644 "$ROTATE_CRON"
+    ok "Port rotation installed via cron (checked every minute)."
+  fi
+}
+
+remove_rotation() {
+  systemctl disable --now "awg-rotate@${IFACE}" >/dev/null 2>&1 || true
+  rm -f "$ROTATE_CRON" "$LOCK" "$LAST"
+  other_tunnels || rm -f "$ROTATE_UNIT" "$ROTATE_BIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+wait_handshake() {
+  info "Waiting for handshake (up to 25s)..."
+  for _ in $(seq 1 25); do
+    if awg show "$IFACE" latest-handshakes 2>/dev/null | awk '{if ($2+0 > 0) found=1} END{exit !found}'; then
+      ok "Handshake established."
+      return 0
+    fi
+    sleep 1
+  done
+  warn "No handshake yet. Check provider firewall for UDP port ${AWG_PORT}."
+  return 1
+}
+
+# ---------- diagnostics ----------
+meta_get() { sed -n "s/^$1=//p" "$META" 2>/dev/null | head -n1; }
+
+# service state helper: systemd template -> active/inactive, cron -> "cron"
+svc_state() {
+  if [[ -f "/etc/systemd/system/$1@.service" ]]; then
+    systemctl is-active "$1@${IFACE}" 2>/dev/null
+  elif [[ -f "/etc/cron.d/$1-${IFACE}" ]]; then
+    echo "cron"
+  else
+    echo "not installed"
+  fi
+}
+
+diagnostics() {
+  local role peer_ip mode
+  role=$(meta_get ROLE)
+  if [[ -z "$role" && -f "$CFG" ]]; then
+    grep -q "Address = ${IR_ADDR}" "$CFG" && role="iran" || role="foreign"
+  fi
+  [[ "$role" == "iran" ]] && peer_ip="$FR_ADDR" || peer_ip="$IR_ADDR"
+
+  echo "${BOLD}== Service ==${RESET}"
+  echo "Interface      : ${IFACE}  (subnet 10.0.${IDX}.0/30)"
+  echo "Label          : $(meta_get LABEL)"
+  echo "Role           : ${role:-unknown}"
+  [[ "$role" == "iran" ]] && echo "Forwarding     : $(meta_get FWD_MODE || true) $(meta_get FWD_PORTS)"
+  [[ "$role" == "iran" ]] && echo "Keep TCP ports : $(meta_get KEEP_TCP_PORTS)"
+  if pgrep -f "amneziawg-go ${IFACE}$" >/dev/null 2>&1; then
+    mode="Userspace (amneziawg-go)"
+  elif ip link show "$IFACE" >/dev/null 2>&1; then
+    mode="Kernel module"
+  else
+    mode="n/a (interface down)"
+  fi
+  echo "Mode           : ${mode}"
+  echo "Conntrack      : $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo ?) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo ?)"
+  echo "RPS (rx-0)     : $(rps_status)"
+  echo "systemd active : $(systemctl is-active "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
+  echo "systemd enabled: $(systemctl is-enabled "awg-quick@${IFACE}" 2>/dev/null || echo n/a)"
+  if [[ "$role" == "iran" ]]; then
+    echo "Watchdog       : $(svc_state awg-watchdog)"
+  fi
+  [[ -f "$CFG" ]] && echo "MTU / S3 / S4  : $(awk -F' = ' '/^MTU/{m=$2} /^S3/{s3=$2} /^S4/{s4=$2} END{print (m?m:"-")" / "(s3?s3:"off")" / "(s4?s4:"off")}' "$CFG")"
+
+  if [[ -n "$(meta_get PORTS)" ]]; then
+    echo
+    echo "${BOLD}== Port rotation ==${RESET}"
+    [[ -x "$ROTATE_BIN" ]] && "$ROTATE_BIN" "$IFACE" --print
+    echo "Rotation svc   : $(svc_state awg-rotate)"
+    echo "Clock NTP sync : $(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+    echo "UTC now        : $(date -u '+%F %T')"
+  fi
+
+  echo
+  echo "${BOLD}== AmneziaWG ==${RESET}"
+  awg show "$IFACE" 2>/dev/null || echo "No device active."
+
+  echo
+  echo "${BOLD}== Ping ${peer_ip} ==${RESET}"
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    ping -c3 -W3 -I "$IFACE" "$peer_ip" 2>&1 | tail -n 4
+  else
+    echo "Interface ${IFACE} is not up."
+  fi
+
+  if [[ "$role" == "iran" ]]; then
+    echo
+    echo "${BOLD}== iptables nat ${DNAT_CHAIN} ==${RESET}"
+    iptables -t nat -L "$DNAT_CHAIN" -n -v --line-numbers 2>/dev/null || echo "Chain ${DNAT_CHAIN} not found."
+  fi
+}
+
+# ---------- multi-tunnel / feature helpers ----------
+list_ifaces() {
+  local f
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" ]] && basename "$f" .meta
+  done
+}
+
+subnet_in_use() { grep -qs "^Address = 10\.0\.${1}\." "${CFG_DIR}"/*.conf 2>/dev/null; }
+
+pick_existing_iface() {
+  local -a l; local x pick
+  mapfile -t l < <(list_ifaces)
+  (( ${#l[@]} > 0 )) || die "No tunnel is configured on this server yet."
+  pick=${l[0]}
+  if (( ${#l[@]} > 1 )); then
+    echo "Configured tunnels:"
+    for x in "${l[@]}"; do
+      echo "  - ${x}  ($(sed -n 's/^ROLE=//p' "${CFG_DIR}/${x}.meta" | head -n1)) $(sed -n 's/^LABEL=//p' "${CFG_DIR}/${x}.meta" | head -n1)"
+    done
+    read -rp "Which interface? [${l[0]}]: " pick
+    pick=${pick:-${l[0]}}
+  fi
+  [[ " ${l[*]} " == *" ${pick} "* ]] || die "Unknown interface '${pick}'."
+  set_iface "$pick"
+  x=$(meta_get IDX); set_subnet "${x:-0}"
+}
+
+pick_new_iface() { # [preferred-name]
+  local def="${1:-}" n=0 in
+  if [[ -z "$def" || -e "${CFG_DIR}/${def}.conf" || -e "/sys/class/net/${def}" ]]; then
+    while [[ -e "${CFG_DIR}/awg${n}.conf" || -e "/sys/class/net/awg${n}" ]]; do n=$((n + 1)); done
+    def="awg${n}"
+  fi
+  if (( FRESH )); then in="$def"; else read -rp "Interface name [$def]: " in; fi
+  in=${in:-$def}
+  [[ "$in" =~ ^awg[0-9]{1,3}$ ]] || die "Interface name must look like awg0, awg1, ..."
+  [[ ! -e "${CFG_DIR}/${in}.conf" && ! -e "/sys/class/net/${in}" ]] || die "'${in}' already exists."
+  set_iface "$in"
+}
+
+assign_subnet() { # IDX
+  is_num "$1" && (( $1 <= 255 )) || die "Invalid tunnel number '$1' (0-255)."
+  subnet_in_use "$1" && die "Subnet 10.0.$1.0/30 is already used by another tunnel here. On the foreign server use a different interface number (option 2)."
+  set_subnet "$1"
+}
+
+meta_set() { # KEY VALUE
+  if grep -q "^$1=" "$META" 2>/dev/null; then
+    sed -i -E "s|^$1=.*|$1=$2|" "$META"
+  else
+    echo "$1=$2" >> "$META"
+  fi
+}
+
+validate_port_list() { # "20000:30000,8443"
+  local list=${1// /} item w=0 a b
+  [[ -n "$list" ]] || return 1
+  for item in ${list//,/ }; do
+    if [[ "$item" =~ ^([0-9]+):([0-9]+)$ ]]; then
+      a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
+      (( a >= 1 && b <= 65535 && a <= b )) || return 1
+      w=$((w + 2))
+    elif is_num "$item" && (( item >= 1 && item <= 65535 )); then
+      w=$((w + 1))
+    else
+      return 1
+    fi
+  done
+  (( w <= 15 ))   # iptables multiport limit (a range counts twice)
+}
+
+ask_forward_mode() {
+  echo "Forwarding mode on this Iran server:"
+  echo "  1 - forward ALL ports except the KEEP list   (default)"
+  echo "  2 - forward ONLY specific ports / ranges     (e.g. 20000:30000,8443)"
+  local fm; read -rp "Choice [1]: " fm
+  if [[ "${fm:-1}" == "2" ]]; then
+    read -rp "Ports/ranges to forward (TCP+UDP): " FWD_PORTS
+    FWD_PORTS=${FWD_PORTS// /}
+    validate_port_list "$FWD_PORTS" || die "Invalid list. Use ports/ranges like 20000:30000,8443 (max 15 entries, a range counts as 2)."
+    FWD_MODE="selective"
+  else
+    FWD_MODE="all"; FWD_PORTS=""
+    local f
+    for f in "${CFG_DIR}"/*.meta; do
+      [[ -e "$f" && "$f" != "$META" ]] && grep -q '^ROLE=iran' "$f" \
+        && warn "Another Iran tunnel exists: with 'forward ALL' this tunnel would shadow/be shadowed by it. Use selective forwarding for multi-tunnel."
+    done
+  fi
+}
+
+# Change FWD_MODE / FWD_PORTS / KEEP_TCP_PORTS of an existing Iran tunnel.
+# The config file is patched AND the iptables chain is replaced atomically
+# (iptables-restore --noflush), so the tunnel is NOT restarted.
+edit_forwarding() {
+  pick_existing_iface
+  [[ "$(meta_get ROLE)" == "iran" ]] || die "${IFACE} is not an Iran-side tunnel (forwarding exists only on the Iran server)."
+  [[ -f "$CFG" ]] || die "No config at ${CFG}."
+
+  local kp specs pool
+  KEEP_TCP_PORTS=$(meta_get KEEP_TCP_PORTS); KEEP_TCP_PORTS=${KEEP_TCP_PORTS:-22,80,443,10052}
+  FWD_MODE=$(meta_get FWD_MODE);             FWD_MODE=${FWD_MODE:-all}
+  FWD_PORTS=$(meta_get FWD_PORTS)
+
+  echo "${BOLD}Current settings of ${IFACE}:${RESET}"
+  echo "  Keep TCP ports : ${KEEP_TCP_PORTS}"
+  echo "  Forward mode   : ${FWD_MODE} ${FWD_PORTS}"
+  echo
+  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
+  ensure_ssh_port_kept
+  validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
+  ask_forward_mode
+
+  specs=$(mktemp)
+  iran_rule_specs | sed 's/^/PostUp = iptables -t nat /' > "$specs"
+
+  # do not race with the rotation service while rewriting the config
+  exec 9>"$LOCK"
+  flock -w 60 9 || { rm -f "$specs"; die "A port rotation is in progress, try again in a minute."; }
+
+  awk -v C="$DNAT_CHAIN" -v NEWF="$specs" '
+    index($0, "-t nat -A " C " ") > 0 {
+      if ($0 ~ /-j DNAT/) next
+      if ($0 ~ /-p tcp/ && $0 ~ /-j RETURN/) next
+      if ($0 ~ /-p udp/ && $0 ~ /-j RETURN/) {
+        print
+        while ((getline l < NEWF) > 0) print l
+        close(NEWF)
+        next
+      }
+    }
+    { print }
+  ' "$CFG" > "${CFG}.new"
+
+  # sanity: the new file must still hold the DNAT rules, else keep the old one
+  if ! grep -q -- '-j DNAT' "${CFG}.new" || ! grep -q -- "--dports ${KEEP_TCP_PORTS} -j RETURN" "${CFG}.new"; then
+    rm -f "${CFG}.new" "$specs"; exec 9>&-
+    die "Could not patch ${CFG} safely (unexpected layout). Nothing was changed."
+  fi
+  mv "${CFG}.new" "$CFG"; chmod 600 "$CFG"
+  meta_set KEEP_TCP_PORTS "$KEEP_TCP_PORTS"
+  meta_set FWD_MODE "$FWD_MODE"
+  meta_set FWD_PORTS "$FWD_PORTS"
+  exec 9>&-
+  rm -f "$specs"
+  ok "Config and metadata updated."
+
+  # live apply (atomic chain replacement, no tunnel restart)
+  if iptables -t nat -L "$DNAT_CHAIN" -n >/dev/null 2>&1; then
+    pool=$(meta_get PORTS); pool=${pool:-$(meta_get PORT)}
+    if {
+         echo "*nat"
+         echo "-F ${DNAT_CHAIN}"
+         echo "-A ${DNAT_CHAIN} -p udp -m multiport --dports ${pool} -j RETURN"
+         iran_rule_specs
+         echo "COMMIT"
+       } | iptables-restore --noflush; then
+      ok "iptables rules applied live (tunnel not restarted)."
+    else
+      warn "Live apply failed. The config is updated; run: systemctl restart awg-quick@${IFACE}"
+    fi
+  else
+    warn "Chain ${DNAT_CHAIN} is not loaded (tunnel down?). New rules apply when ${IFACE} starts."
+  fi
+
+  echo
+  iptables -t nat -L "$DNAT_CHAIN" -n -v --line-numbers 2>/dev/null || true
+}
+
+# ---------- overview table (all tunnels) ----------
+meta_of() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n1; } # FILE KEY
+
+human_bytes() {
+  awk -v b="${1:-0}" 'BEGIN{
+    split("B KiB MiB GiB TiB", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i]
+  }'
+}
+
+fmt_age() { # seconds -> "12s ago", "3m05s ago", "2h10m ago", "1d03h ago"
+  local s=$1
+  if   (( s < 60 ));    then printf '%ds ago' "$s"
+  elif (( s < 3600 ));  then printf '%dm%02ds ago' $((s / 60)) $((s % 60))
+  elif (( s < 86400 )); then printf '%dh%02dm ago' $((s / 3600)) $(( (s % 3600) / 60 ))
+  else                       printf '%dd%02dh ago' $((s / 86400)) $(( (s % 86400) / 3600 ))
+  fi
+}
+
+overview() {
+  local -a l
+  local x m role idx label peer port st hs ts age rx tx traffic pg now
+  mapfile -t l < <(list_ifaces)
+  (( ${#l[@]} > 0 )) || die "No tunnel is configured on this server yet."
+  now=$(date +%s)
+
+  printf '%s%-8s %-14s %-8s %-12s %-6s %-6s %-14s %-22s %s%s\n' "$BOLD" \
+    IFACE LABEL ROLE SUBNET PORT STATE HANDSHAKE "RX / TX" PING "$RESET"
+  printf '%s\n' "----------------------------------------------------------------------------------------------------"
+
+  for x in "${l[@]}"; do
+    m="${CFG_DIR}/${x}.meta"
+    role=$(meta_of "$m" ROLE); idx=$(meta_of "$m" IDX); idx=${idx:-0}
+    label=$(meta_of "$m" LABEL); label=${label:--}
+    peer=$(meta_of "$m" PEER_ADDR)
+    port=$(awg show "$x" listen-port 2>/dev/null)
+    [[ -n "$port" ]] || port=$(awk -F' *= *' '/^ListenPort/{print $2; exit}' "${CFG_DIR}/${x}.conf" 2>/dev/null)
+    port=${port:--}
+
+    if ip link show "$x" >/dev/null 2>&1; then
+      printf -v st '%-6s' "up"; st="${GREEN}${st}${RESET}"
+
+      ts=$(awg show "$x" latest-handshakes 2>/dev/null | awk '{if ($2+0 > m) m=$2+0} END{print m+0}')
+      if (( ts > 0 )); then
+        age=$(( now - ts )); (( age < 0 )) && age=0
+        printf -v hs '%-14s' "$(fmt_age "$age")"
+        if (( age > 240 )); then hs="${YELLOW}${hs}${RESET}"; else hs="${GREEN}${hs}${RESET}"; fi
+      else
+        printf -v hs '%-14s' "never"; hs="${RED}${hs}${RESET}"
+      fi
+
+      rx=0; tx=0
+      read -r rx tx < <(awg show "$x" transfer 2>/dev/null | awk '{r+=$2; t+=$3} END{print r+0, t+0}')
+      printf -v traffic '%-22s' "$(human_bytes "${rx:-0}") / $(human_bytes "${tx:-0}")"
+
+      pg=""
+      [[ -n "$peer" ]] && pg=$(ping -c1 -W2 -I "$x" "$peer" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms.*/\1 ms/p' | head -n1)
+      if [[ -n "$pg" ]]; then
+        printf -v pg '%-8s' "$pg"; pg="${GREEN}${pg}${RESET}"
+      else
+        printf -v pg '%-8s' "FAIL"; pg="${RED}${pg}${RESET}"
+      fi
+    else
+      printf -v st '%-6s' "down"; st="${RED}${st}${RESET}"
+      printf -v hs '%-14s' "-"
+      printf -v traffic '%-22s' "-"
+      pg="-"
+    fi
+
+    printf '%-8s %-14s %-8s %-12s %-6s %s %s %s %s\n' \
+      "$x" "$label" "${role:-?}" "10.0.${idx}.0/30" "$port" "$st" "$hs" "$traffic" "$pg"
+  done
+
+  echo
+  echo "${#l[@]} tunnel(s).  PING = 1 packet (timeout 2s) through the tunnel to the peer; handshake older than 4 min is yellow."
+}
+
+emergency_switch() {
+  [[ -n "$(meta_get PORTS)" ]] || die "Port rotation is not enabled on ${IFACE}."
+  [[ -x "$ROTATE_BIN" ]] || die "Rotation script missing (${ROTATE_BIN})."
+  PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+  local cur in new before after
+  cur=$(meta_get ROT_OFFSET); cur=${cur:-0}
+  ROT_OFFSET=$cur; before=$(rot_port 0)
+  echo "Current emergency shift (ROT_OFFSET): ${cur}   (port now: ${before})"
+  echo "Run this on BOTH servers. Press Enter for +1 on the first server; on the"
+  echo "second server type the SAME final number the first one printed."
+  read -rp "New ROT_OFFSET [$((cur + 1))]: " in
+  new=${in:-$((cur + 1))}
+  is_num "$new" || die "ROT_OFFSET must be a number."
+  ROT_OFFSET=$new; after=$(rot_port 0)
+  meta_set ROT_OFFSET "$new"
+  info "Port ${before} -> ${after}; applying now..."
+  "$ROTATE_BIN" "$IFACE" --once
+  ok "ROT_OFFSET is now ${new} (port ${after}). On the OTHER server enter exactly: ${new}"
+}
+
+show_info() {
+  local role; role=$(meta_get ROLE)
+  if [[ "$role" == "foreign" ]]; then
+    decode_token "$(meta_get TOKEN)"
+    PORTS=$(meta_get PORTS); PSK=$(meta_get PSK)
+    ROT_OFFSET=$(meta_get ROT_OFFSET); ROT_OFFSET=${ROT_OFFSET:-0}
+    if [[ -n "$PORTS" ]]; then AWG_PORT=$(rot_port 0); else AWG_PORT=$(meta_get PORT); fi
+    MTU=${MTU:-$(meta_get MTU)}
+    echo "${YELLOW}${BOLD}Token for ${IFACE} (paste on the Iran server, option 1):${RESET}"
+    echo "${CYAN}$(encode_token)${RESET}"
+  elif [[ "$role" == "iran" ]]; then
+    echo "${YELLOW}${BOLD}Iran public key for ${IFACE} (paste on the foreign server, option 3):${RESET}"
+    echo "${CYAN}$(awk '/^PrivateKey/{print $3; exit}' "$CFG" | awg pubkey)${RESET}"
+  else
+    die "Unknown role in ${META}."
+  fi
+}
+
+# ---------- Iran peer + Quick-Add (foreign) ----------
+valid_wg_key() { [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; }
+
+# Adds/replaces the Iran peer of the CURRENT tunnel ($IFACE, $IR_PUB must be set).
+# Zero-downtime (awg syncconf); falls back to a full restart. Used by option 3
+# and by Quick-Add.
+apply_iran_peer() {
+  local psk
+  psk=$(sed -n 's/^PSK=//p' "$META" 2>/dev/null | head -n1)
+  [[ -n "$psk" ]] || psk=$(awk '/^PresharedKey/{print $3; exit}' "$CFG")
+  [[ -n "$psk" ]] || die "Could not recover PresharedKey."
+
+  # do not race with the rotation service while rewriting the config
+  exec 9>"$LOCK"
+  flock -w 60 9 || die "A port rotation is in progress, try again in a minute."
+  awk '/^\[Peer\]/{exit} {print}' "$CFG" > "${CFG}.new"
+  cat >> "${CFG}.new" <<EOF
+
+[Peer]
+PublicKey = ${IR_PUB}
+PresharedKey = ${psk}
+AllowedIPs = ${IR_ADDR}/32
+PersistentKeepalive = 25
+EOF
+  mv "${CFG}.new" "$CFG"; chmod 600 "$CFG"
+  exec 9>&-
+
+  set -a; . /etc/default/amneziawg 2>/dev/null || true; set +a
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    # Zero-downtime: only the peer list is synced, the interface stays up.
+    if awg syncconf "$IFACE" <(awg-quick strip "$IFACE"); then
+      ok "Iran peer applied live (no interface restart)."
+    else
+      warn "syncconf failed; falling back to a full restart."
+      bring_up
+      ok "Iran peer added (interface restarted)."
+    fi
+  else
+    bring_up
+    ok "Interface was down; started with the new peer."
+  fi
+}
+
+find_foreign_src() { # first foreign-side tunnel (template for Quick-Add)
+  local x
+  for x in $(list_ifaces); do
+    if [[ "$(meta_of "${CFG_DIR}/${x}.meta" ROLE)" == "foreign" ]]; then echo "$x"; return 0; fi
+  done
+  return 1
+}
+
+next_free_idx() { # lowest tunnel number whose name AND subnet are free
+  local n
+  for (( n = 0; n <= 255; n++ )); do
+    [[ -e "${CFG_DIR}/awg${n}.conf" || -e "${CFG_DIR}/awg${n}.meta" || -e "/sys/class/net/awg${n}" ]] && continue
+    subnet_in_use "$n" && continue
+    echo "$n"; return 0
+  done
+  return 1
+}
+
+quick_add_iran() {
+  local src srcm srcconf n nic
+  command -v awg >/dev/null 2>&1 || die "AmneziaWG is not installed here. Run option 2 first."
+  src=$(find_foreign_src) || die "No foreign tunnel exists on this server yet. Run option 2 first."
+  srcm="${CFG_DIR}/${src}.meta"; srcconf="${CFG_DIR}/${src}.conf"
+  info "Quick-Add: inheriting settings from ${src}."
+
+  # --- inherited settings ---
+  FOREIGN_IP=$(meta_of "$srcm" TOKEN | base64 -d 2>/dev/null | cut -d'|' -f2)
+  [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9.:-]+$ ]] || FOREIGN_IP=$(pub_ip)
+  if [[ -z "$FOREIGN_IP" ]]; then
+    read -rp "Could not detect the FOREIGN public IP. Enter it: " FOREIGN_IP
+    [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "Valid foreign host required."
+  fi
+  MTU=$(meta_of "$srcm" MTU); valid_mtu "$MTU" || MTU=$DEFAULT_MTU
+  if grep -Eq '^S3 *= *[1-9]' "$srcconf" 2>/dev/null; then USE_S34=1; else USE_S34=0; fi
+  local s4src; s4src=$(awk '/^S4 /{print $3}' "$srcconf")
+  if   [[ -z "$s4src" ]]; then S4_MODE=off
+  elif (( s4src < 10 )); then S4_MODE=low
+  else S4_MODE=normal; fi
+
+  # --- next free interface / subnet ---
+  n=$(next_free_idx) || die "No free tunnel number left (0-255)."
+  set_iface "awg${n}"
+  assign_subnet "$n"
+  nic=$(main_iface); [[ -n "$nic" ]] || die "Cannot detect default network interface."
+
+  # --- the only question ---
+  ask_label
+
+  # --- keys, rotation pool (no overlap with other tunnels), obfuscation ---
+  PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
+  ROT_OFFSET=0
+  gen_ports
+  AWG_PORT=$(rot_port 0)
+  gen_profile
+  SELF_ADDR="$FR_ADDR"; IR_PUB=""
+
+  write_foreign_cfg "$nic"
+  ufw_open
+  {
+    echo "ROLE=foreign"; echo "NIC=${nic}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${IR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+    echo "UFW_PORTS=${UFW_PORTS:-}"
+    echo "TOKEN=$(encode_token)"
+  } > "$META"; chmod 600 "$META"
+  bring_up
+  vnstat_register "$nic" "$IFACE"
+  install_rotation
+
+  echo
+  ok "${IFACE} ready: 10.0.${IDX}.0/30  label=${LABEL:--}  MTU=${MTU}  S3/S4=$([[ $USE_S34 -eq 1 ]] && echo on || echo off)"
+  ok "Port pool: ${PORTS}   (today: ${AWG_PORT})"
+  warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too: ${PORTS}"
+  echo "${YELLOW}${BOLD}Token -> paste on the new Iran server (option 1):${RESET}"
+  echo "${CYAN}$(encode_token)${RESET}"
+  echo
+
+  # --- register the Iran key right here (this script stays open) ---
+  while :; do
+    read -rp "Paste the IRAN public key here when ready (or press Enter to add it later via option 3): " IR_PUB
+    IR_PUB=${IR_PUB// /}
+    if [[ -z "$IR_PUB" ]]; then
+      info "Skipped. Add it later with option 3 (choose ${IFACE})."
+      return 0
+    fi
+    if valid_wg_key "$IR_PUB"; then
+      apply_iran_peer
+      wait_handshake || true
+      return 0
+    fi
+    warn "That does not look like a valid public key (44 chars, base64). Try again, or press Enter to skip."
+  done
+}
+
+# ---------- vnstat traffic stats (persistent across port rotation) ----------
+vnstat_ok() { command -v vnstat >/dev/null 2>&1; }
+
+install_vnstat() {
+  if ! vnstat_ok; then
+    info "Installing vnstat..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq vnstat >/dev/null 2>&1 || { warn "vnstat could not be installed (traffic stats unavailable)."; return 1; }
+  fi
+  systemctl enable --now vnstat >/dev/null 2>&1 || warn "Could not enable the vnstat service."
+  vnstat_ok && ok "vnstat is ready (service enabled)."
+}
+
+# Registers interfaces in the vnstat database. Safe to call repeatedly; the
+# daemon is only restarted when something new was actually added.
+vnstat_register() { # IFACE...
+  vnstat_ok || return 0
+  local i added=0
+  for i in "$@"; do
+    [[ -n "$i" ]] || continue
+    vnstat --add -i "$i" >/dev/null 2>&1 && added=1 || true
+  done
+  (( added )) && { systemctl restart vnstat >/dev/null 2>&1 || true; }
+  return 0
+}
+
+traffic_row() { # DISPLAY_NAME COLOR IFACE
+  local disp=$1 col=$2 i=$3 out cell
+  local -a f
+  out=$(vnstat --oneline b -i "$i" 2>/dev/null | head -n1)
+  IFS=';' read -ra f <<< "$out"
+  printf -v cell '%-26s' "$disp"
+  if (( ${#f[@]} >= 11 )) && is_num "${f[3]:-}" && is_num "${f[4]:-}" && is_num "${f[5]:-}" && is_num "${f[10]:-}"; then
+    printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" \
+      "$(human_bytes "${f[3]}")" "$(human_bytes "${f[4]}")" "$(human_bytes "${f[5]}")" "$(human_bytes "${f[10]}")"
+  elif (( ${#f[@]} >= 11 )); then   # older vnstat without byte mode: show its own units
+    printf '  %s%s%s  %10s / %10s = %10s  %12s\n' "$col" "$cell" "$RESET" "${f[3]}" "${f[4]}" "${f[5]}" "${f[10]}"
+  else
+    printf '  %s%s%s  %s%-36s%s  %s%12s%s\n' "$col" "$cell" "$RESET" "$GRAY" "collecting..." "$RESET" "$GRAY" "-" "$RESET"
+  fi
+}
+
+traffic_stats() {
+  local nic x label in w=78
+  if ! vnstat_ok; then
+    read -rp "vnstat is not installed on this server. Install it now? [Y/n]: " in
+    if [[ "${in,,}" == "n" ]]; then info "Cancelled."; return 0; fi
+    install_vnstat || return 1
+  fi
+  nic=$(main_iface)
+  vnstat_register "$nic" $(list_ifaces)
+
+  menu_section "Traffic Summary (vnstat)" "$w"
+  printf '  %s%-26s  %-36s  %12s%s\n' "$BOLD" "INTERFACE" "TODAY (RX / TX = TOTAL)" "THIS MONTH" "$RESET"
+  echo "  ${GRAY}$(hline "$w")${RESET}"
+  [[ -n "$nic" ]] && traffic_row "${nic} (SERVER/DC)" "${BOLD}${YELLOW}" "$nic"
+  for x in $(list_ifaces); do
+    label=$(meta_of "${CFG_DIR}/${x}.meta" LABEL)
+    traffic_row "${x}${label:+ (${label})}" "$CYAN" "$x"
+  done
+  echo
+  echo "  ${GRAY}Days/months follow this server's clock (TZ $(date +%Z)) - keep that in mind when comparing with the datacenter graph.${RESET}"
+  echo
+
+  while :; do
+    read -rp "  View daily breakdown for an interface? (e.g. ${nic:-eth0} / awg0, Enter to exit): " in
+    [[ -n "$in" ]] || break
+    [[ "$in" =~ ^[A-Za-z0-9_.:-]+$ ]] || { warn "Invalid interface name."; continue; }
+    vnstat -d -i "$in" || warn "No data for '${in}' yet."
+    echo
+  done
+}
+
+# ---------- role-aware menu ----------
+MENU_W=54
+HAS_FOREIGN=0; HAS_IRAN=0; N_TUNNELS=0
+
+detect_roles() {
+  local f r
+  HAS_FOREIGN=0; HAS_IRAN=0; N_TUNNELS=0
+  for f in "${CFG_DIR}"/*.meta; do
+    [[ -e "$f" ]] || continue
+    N_TUNNELS=$((N_TUNNELS + 1))
+    r=$(meta_of "$f" ROLE)
+    [[ "$r" == "foreign" ]] && HAS_FOREIGN=1
+    [[ "$r" == "iran" ]]    && HAS_IRAN=1
+  done
+}
+
+hline() { # N -> N thin-rule characters
+  local i out=""
+  for (( i = 0; i < $1; i++ )); do out+="$HL"; done
+  printf '%s' "$out"
+}
+
+status_bar() {
+  local role rps st sep=" ${GRAY}${VL}${RESET} "
+  if   (( HAS_FOREIGN && HAS_IRAN )); then role="${GREEN}${BOLD}FOREIGN${RESET}+${YELLOW}${BOLD}IRAN${RESET}"
+  elif (( HAS_FOREIGN ));             then role="${GREEN}${BOLD}FOREIGN${RESET}"
+  elif (( HAS_IRAN ));                then role="${YELLOW}${BOLD}IRAN${RESET}"
+  else                                     role="${GRAY}NOT CONFIGURED${RESET}"
+  fi
+  echo
+  echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
+  printf '  Role: %s%sTunnels: %s%s%s' "$role" "$sep" "$BOLD" "$N_TUNNELS" "$RESET"
+  if (( HAS_FOREIGN || HAS_IRAN )); then
+    st=$(rps_status); st=${st%% *}
+    case "$st" in
+      on)  rps="${GREEN}on${RESET}" ;;
+      off) rps="${GRAY}off${RESET}" ;;
+      *)   rps="${GRAY}n/a${RESET}" ;;
+    esac
+    printf '%sRPS: %s' "$sep" "$rps"
+  fi
+  echo
+  echo "  ${GRAY}$(hline "$MENU_W")${RESET}"
+}
+
+menu_section() { # TITLE [WIDTH]  ->  "── Title ─────────"
+  local t=$1 w=${2:-$MENU_W}
+  echo
+  printf '  %s%s%s %s%s%s %s%s%s\n' "$GRAY" "$(hline 2)" "$RESET" "${BOLD}${YELLOW}" "$t" "$RESET" \
+    "$GRAY" "$(hline $(( w - ${#t} - 4 )))" "$RESET"
+}
+
+menu_item() { # NUMBER LABEL [HINT] [danger]   (numbers are FIXED, see the case below)
+  if [[ "${4:-}" == "danger" ]]; then
+    printf '  %s%-4s%s %s%-40s%s' "$CYAN" "[$1]" "$RESET" "$RED" "$2" "$RESET"
+  else
+    printf '  %s%-4s%s %-40s' "$CYAN" "[$1]" "$RESET" "$2"
+  fi
+  [[ -n "${3:-}" ]] && printf '%s%s%s' "$GRAY" "$3" "$RESET"
+  echo
+}
+
+# Static menu: every option always shows with the same number, whatever the role.
+build_menu() {
+  menu_section "Setup"
+  menu_item 1  "IRAN server"                              "run AFTER the foreign server"
+  menu_item 2  "FOREIGN server"                           "run this FIRST"
+  menu_item 3  "FOREIGN: add / update Iran peer key"
+  menu_item 11 "FOREIGN: quick-add another Iran server"
+
+  menu_section "Monitor"
+  menu_item 4  "Diagnostics"
+  menu_item 7  "Show token / public key"
+  menu_item 8  "Overview table of ALL tunnels"
+  menu_item 12 "Traffic stats (daily / monthly)"
+
+  menu_section "Manage"
+  menu_item 6  "Emergency port switch"                    "run on BOTH servers"
+  menu_item 9  "IRAN: edit forwarded / KEEP ports"
+  menu_item 10 "Enable / disable RPS (both servers)"
+  menu_item 13 "Change S4 padding"                      "run on BOTH servers"
+  menu_item 14 "IRAN: multi-tunnel load balance"
+  menu_item 15 "Change tunnel MTU"                      "run on BOTH servers"
+  menu_section "Automatic mode"
+  menu_item 16 "Enable automatic management" "both servers"
+  menu_item 17 "CPU, network and path status"
+  menu_item 18 "Restore original settings" "local host only"
+  menu_item 19 "History of automatic decisions"
+  menu_item 5  "Uninstall & clean up" "" danger
+
+  echo
+  printf '  %s%-4s %s%s\n' "$GRAY" "[0]" "Exit" "$RESET"
+}
+
+# ============================ MENU ============================
+# ---------- automatic management, separate from manual option 14 ----------
+NP_STORE=/var/lib/netplas5
+NP_ROOT=/usr/local/lib/netplas5
+NP_UNIT=/etc/systemd/system/netplas5.service
+NP_RUN=/run/netplas5
+np_engine() {
+  cat <<'NETPLAS5_ENGINE'
+#!/usr/bin/env python3
+"""Netplas 5.0 RC. The existing single-peer v4 tunnel is the control plane.
+No remote shell, HTTP API, shared private keys or changes to the primary files.
+Linux, systemd, Python >= 3.8. No third-party Python dependencies.
+"""
+import base64, collections, fcntl, hashlib, hmac, ipaddress, json
+import os, re, secrets, shlex, shutil, signal, socket, statistics, subprocess, sys
+import time
+from pathlib import Path
+
+CONF = Path('/etc/amnezia/amneziawg')
+STORE = Path('/var/lib/netplas5')
+RUN = Path('/run/netplas5')
+SYS = Path('/sys/class/net')
+PROC = Path('/proc')
+GLOBAL = PROC/'sys/net/core'
+CONTROL = 47751
+VERSION = '5.0-rc1'
+CHAIN = 'NP5_BAL'
+TICK = 10
+os.environ.update(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+os.umask(0o077)
+
+class Problem(Exception):
+    pass
+
+def require(test, why):
+    if not test:
+        raise Problem(why)
+
+def cmd(*args, data=None, soft=False, timeout=8):
+    # All arguments are separate. Never print stdin, key data or untrusted stderr.
+    try:
+        p = subprocess.run(list(map(str, args)), input=data, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        if p.returncode == 0:
+            return p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if not soft:
+        raise Problem('Command failed: ' + ' '.join(map(str, args[:3])))
+    return None
+
+def read(path, default=''):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+def atomic(path, content):
+    tmp = path.with_suffix('.tmp.' + secrets.token_hex(5))
+    try:
+        with tmp.open('x') as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def save(path, obj):
+    atomic(path, json.dumps(obj, sort_keys=True) + '\n')
+
+def obj(path, default):
+    return json.loads(read(path) or json.dumps(default))
+
+def log(event):
+    print(time.strftime('%F %T'), event, flush=True)
+
+def fields(path):
+    return {k.strip():v.strip() for line in read(path).splitlines() if '=' in line
+            for k,v in [line.split('=',1)]}
+
+def key(s):
+    return isinstance(s,str) and re.fullmatch(r'[A-Za-z0-9+/]{43}=',s) and \
+        base64.b64encode(base64.b64decode(s)).decode() == s and base64.b64decode(s) != bytes(32)
+
+def portlist(s):
+    n = 0
+    for part in s.split(','):
+        require(re.fullmatch(r'[1-9]\d{0,4}(:[1-9]\d{0,4})?', part), 'Invalid port list')
+        bounds = list(map(int,part.split(':')))
+        require(1 <= bounds[0] <= bounds[-1] <= 65535, 'Invalid port range')
+        n += len(bounds)
+    require(n <= 15, 'Too many port entries')
+    return s
+
+def covers(s,port):
+    return any(int(x.split(':')[0]) <= port <= int(x.split(':')[-1]) for x in s.split(','))
+
+def meta(dev):
+    return fields(CONF/(dev+'.meta'))
+
+def discover(wanted=''):
+    choices = [f.stem for f in CONF.glob('awg*.meta') if re.fullmatch(r'awg[0-9]{1,3}', f.stem)]
+    if not wanted:
+        require(len(choices)==1, 'Select one existing primary with --auto awgN')
+        wanted = choices[0]
+    require(wanted in choices, 'No matching Netplas primary')
+    return wanted
+
+def base(dev):
+    m = meta(dev)
+    path = CONF/(dev+'.conf')
+    c = fields(path)
+    role = m.get('ROLE')
+    require(role in ('iran','foreign') and read(path).count('[Peer]') == 1,
+            'Finish base pairing first. Need one peer per interface.')
+    require(key(c.get('PrivateKey')) and key(c.get('PublicKey')) and key(c.get('PresharedKey')),
+            'Expected the original single-peer Netplas key setup')
+    require(c['PresharedKey'] == m.get('PSK'), 'PSK mismatch between .conf and .meta')
+    address = ipaddress.IPv4Interface(c['Address'])
+    peer = str(ipaddress.IPv4Address(m['PEER_ADDR']))
+    require(address.network.prefixlen == 30 and address.ip != ipaddress.ip_address(peer) and
+            c.get('AllowedIPs') == peer+'/32' and ipaddress.ip_address(peer) in address.network.hosts(),
+            'Expected Netplas /30 and a single /32 allowed IP')
+    nic = m.get('NIC','')
+    require(re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}',nic) and (SYS/nic).is_dir(), 'Invalid or missing main NIC')
+    if role == 'iran':
+        require(not (CONF/'lb.conf').exists(), 'Manual option 14 is active. Auto will not replace it.')
+        require(sum(fields(f).get('ROLE')=='iran' for f in CONF.glob('awg*.meta'))==1,
+                'Multiple manual Iran tunnels. Use manual LB or monitor, not both controllers.')
+        require(m.get('FWD_MODE') in ('all','selective'), 'Unknown forwarding policy')
+        portlist(m['KEEP_TCP_PORTS'])
+        if m['FWD_MODE']=='selective':
+            portlist(m['FWD_PORTS'])
+        portlist(m.get('PORTS') or m['PORT'])
+        # Only mirror a stock primary layout, never widen a custom port policy.
+        ipaddress.IPv4Address(c['Endpoint'].rsplit(':',1)[0])
+    return m,c,role,nic,str(address.ip),peer
+
+def cpus():
+    ids = []
+    for field in read(Path('/sys/devices/system/cpu/online'),'0').split(','):
+        a,_,b = field.partition('-')
+        ids.extend(range(int(a),int(b or a)+1))
+    return ids
+
+def mask(ids):
+    value=sum(1<<n for n in set(ids))
+    parts=[]
+    while value:
+        parts.append('%08x'%(value & 0xffffffff))
+        value >>= 32
+    return ','.join(reversed(parts)).lstrip('0') or '0'
+
+def queues(nic,kind):
+    return sorted((SYS/nic/'queues').glob(kind+'-*'),key=lambda p:int(p.name.split('-')[1]))
+
+def machine(nic):
+    name = re.search(r'^model name\s*:\s*(.+)',read(PROC/'cpuinfo'),re.M)
+    drv = (SYS/nic/'device/driver').resolve().name
+    features = cmd('ethtool','-k',nic,soft=True) or ''
+    print('Netplas',VERSION,'|',os.uname().release,'|',name[1] if name else os.uname().machine)
+    print('vCPU',len(cpus()),'|',read(PROC/'meminfo').splitlines()[0],
+          '| VM',cmd('systemd-detect-virt',soft=True) or 'unknown / physical')
+    print(nic,drv,'| RX',len(queues(nic,'rx')),'TX',len(queues(nic,'tx')),
+          '| irqbalance',cmd('systemctl','is-active','irqbalance',soft=True) or 'inactive/unknown')
+    for k in ('generic-receive-offload','generic-segmentation-offload','tcp-segmentation-offload',
+              'rx-udp-gro-forwarding','tx-udp-segmentation'):
+        line = next((x.strip() for x in features.splitlines() if x.strip().startswith(k+':')),None)
+        if line: print(line)
+    for kind,setting in [('rx','rps_cpus'),('rx','rps_flow_cnt'),('tx','xps_cpus')]:
+        print(setting, ' '.join(read(q/setting,'n/a') for q in queues(nic,kind)))
+    print('UDP RSS:',(cmd('ethtool','-n',nic,'rx-flow-hash','udp4',soft=True) or 'unknown').replace('\n',' '))
+    for line in read(PROC/'interrupts').splitlines():
+        if nic in line and ':' in line:
+            irq=line.partition(':')[0].strip()
+            print('IRQ',irq,line.split()[-1],read(PROC/'irq'/irq/'effective_affinity_list','?'))
+    rings=cmd('ethtool','-g',nic,soft=True)
+    if rings: print('Receive/transmit rings (read only):', ' '.join(rings.split()))
+    used=read(PROC/'sys/net/netfilter/nf_conntrack_count','?')
+    total=read(PROC/'sys/net/netfilter/nf_conntrack_max','?')
+    print('Conntrack',used,'/',total,'| Auto does not add NOTRACK rules.')
+
+def snapshot():
+    cpu={}
+    for line in read(PROC/'stat').splitlines():
+        p=line.split()
+        if p and re.fullmatch(r'cpu\d+',p[0]):
+            cpu[int(p[0][3:])] = list(map(int,p[1:9]))
+    net={}
+    for line in read(PROC/'net/dev').splitlines():
+        if ':' in line:
+            dev,_,vals=line.partition(':')
+            v=list(map(int,vals.split()))
+            net[dev.strip()]=[v[0],v[8],v[1],v[9],v[3]+v[11],v[2]+v[10]]
+    soft=[list(map(lambda x:int(x,16),l.split()[:3])) for l in read(PROC/'net/softnet_stat').splitlines() if l]
+    return time.monotonic(),cpu,net,[sum(row[i] for row in soft) for i in (1,2)]
+
+def delta(now,prev):
+    return [max(0,a-b) for a,b in zip(now,prev)]
+
+def sample(prev,cur,nic,dev,rtt):
+    elapsed=max(.1,cur[0]-prev[0])
+    per={}
+    for i,counts in cur[1].items():
+        if i not in prev[1]: continue
+        v=delta(counts,prev[1][i])
+        t=sum(v) or 1
+        per[i]=[round(100*x/t,2) for x in (sum(v[:3]+v[5:7]),v[2],v[6],v[7])]
+    require(per and nic in cur[2] and nic in prev[2],'Missing CPU/NIC counters')
+    rates={}
+    for name,v in cur[2].items():
+        if name in prev[2] and (name in (dev,nic) or name.startswith('np5p')):
+            row=delta(v,prev[2][name])
+            rates[name]=[round(x*f/elapsed,3) for x,f in zip(row,(8e-6,8e-6,1,1,1,1))]
+    a=rates[nic]
+    drops,sq=delta(cur[3],prev[3])
+    return dict(cores=per,rates=rates,peak=max(x[0] for x in per.values()),
+                avg=round(statistics.mean(x[0] for x in per.values()),2),
+                soft=max(x[2] for x in per.values()),steal=max(x[3] for x in per.values()),
+                mbps=round(a[0]+a[1],2),pps=int(a[2]+a[3]),drop=round(a[4]+drops/elapsed,3),
+                netdrop=round(drops/elapsed,3),squeeze=round(sq/elapsed,3),rtt=rtt,loss=int(rtt is None),
+                ram=read(PROC/'meminfo').split('MemAvailable:')[-1].split('kB')[0].strip()[:18],
+                load=read(PROC/'loadavg').split()[:3])
+
+def ping(dev,peer,size=0):
+    args=['ping','-4','-n','-c','1','-W','1','-I',dev]
+    if size: args+=['-M','do','-s',str(size-28)]
+    out=cmd(*args,peer,soft=True,timeout=3)
+    if out is None: return None
+    hit=re.search(r'time[<=]([0-9.]+)',out)
+    return float(hit[1]) if hit else None
+
+def report(s):
+    print(' CPU    busy%   system%    soft%   steal%')
+    for i,v in s['cores'].items():
+        print('%4s  %7.2f   %7.2f  %7.2f  %7.2f'%(i,*v))
+    print(' Interface     Rx Mbps     Tx Mbps       Rx pps       Tx pps   drop/s  err/s')
+    for n,v in s['rates'].items():
+        print('%10s %11.2f %11.2f %12.0f %12.0f %8.2f %6.2f'%(n,*v))
+    print('NIC + softnet drops/s',s['drop'],'| squeezed/s',s['squeeze'],'| base RTT ms',s['rtt'],
+          '| load',' '.join(s['load']),'| available kB',s['ram'])
+    if s['peak']>=90 and s['peak']-s['avg']>12:
+        print('WARNING: uneven CPU load. One sample alone does not trigger changes.')
+
+def inspect(dev,live=False):
+    m=meta(dev)
+    nic=m['NIC']
+    machine(nic)
+    print('Primary',dev,'| MTU',read(SYS/dev/'mtu','?'),'| role',m.get('ROLE'))
+    st=obj(RUN/'status.json',{})
+    if st and st['dev']==dev:
+        if time.time()-(RUN/'status.json').stat().st_mtime>60:
+            print('WARNING stale sample. Verify netplas5.service before relying on this report.')
+        print('Last sample:',st['time'],'| peer agent:',st['paired'],'| active:',st['active'],
+              '| desired:',st['target'],'| trial:',st['trial'],'| recent ICMP loss %:',st['loss_pct'])
+        print('Auxiliary paths:',st['lanes'])
+        print('Last action:',st['action'])
+        report(st['sample'])
+    if live or not st or st.get('dev')!=dev:
+        start=snapshot()
+        time.sleep(2)
+        report(sample(start,snapshot(),nic,dev,ping(dev,m['PEER_ADDR'])))
+    if m.get('ROLE')=='iran':
+        table=cmd('iptables','-w','3','-t','nat','-L',CHAIN,'-vnx',soft=True)
+        if table: print(table)
+
+# All newly installed rules carry a unique tag. No built-in table is flushed.
+def ipt(table,op,chain,args=(),soft=False):
+    return cmd('iptables','-w','3','-t',table,op,chain,*args,soft=soft)
+
+def tagged(args):
+    i=args.index('-j')
+    return args[:i]+['-m','comment','--comment','netplas5']+args[i:]
+
+def add_rule(table,chain,args):
+    args=tagged(args)
+    row=[table,chain,args]
+    rules=obj(RUN/'rules.json',[])
+    if row not in rules:
+        require(ipt(table,'-C',chain,args,True) is None,'Rule tag already in use')
+        save(RUN/'rules.json',rules+[row])
+    if ipt(table,'-C',chain,args,True) is None:
+        ipt(table,'-I',chain,args)
+
+def remove_rules():
+    path=RUN/'rules.json'
+    pending=[]
+    for table,chain,args in reversed(obj(path,[])):
+        if ipt(table,'-C',chain,args,True) is not None and ipt(table,'-D',chain,args,True) is None:
+            pending.append([table,chain,args])
+    if pending: save(path,pending)
+    else: path.unlink(missing_ok=True)
+    require(not pending,'Could not remove one or more managed rules')
+
+def list_rules(chain):
+    return [shlex.split(line) for line in ipt('nat','-S',chain).splitlines() if line.startswith('-A ')]
+
+def balance_rules(m,targets,canary=False):
+    # Targets are healthy auxiliaries only, plus None for primary fallback.
+    keep=portlist(m['KEEP_TCP_PORTS'])
+    pool=portlist(m.get('PORTS') or m['PORT'])
+    rules=[f'-A {CHAIN} -p tcp -m multiport --dports {keep} -j RETURN',
+           f'-A {CHAIN} -p udp -m multiport --dports {pool} -j RETURN']
+    ports=' -m multiport --dports '+portlist(m['FWD_PORTS']) if m['FWD_MODE']=='selective' else ''
+    for proto in ('tcp','udp'):
+        for i,addr in enumerate(targets):
+            if addr is None: break
+            left=20 if canary and not i else len(targets)-i
+            stat=f' -m statistic --mode nth --every {left} --packet 0' if left>1 else ''
+            rules.append(f'-A {CHAIN} -p {proto}{ports}{stat} -j DNAT --to-destination {ipaddress.IPv4Address(addr)}')
+    return rules
+
+def unhook():
+    path=RUN/'balance.json'
+    b=obj(path,None)
+    if b is None: return
+    args=b['jump']
+    # Stop assigning new connections first. Do not delete conntrack entries.
+    if ipt('nat','-C','PREROUTING',args,True) is not None:
+        ipt('nat','-D','PREROUTING',args)
+    if ipt('nat','-S',CHAIN,soft=True) is not None:
+        ipt('nat','-F',CHAIN)
+        ipt('nat','-X',CHAIN)
+    path.unlink(missing_ok=True)
+
+def balance(dev,nic,targets,canary=False):
+    if not any(targets):
+        unhook()
+        return
+    m=meta(dev)
+    require(m['NIC']==nic and m.get('FWD_MODE') in ('all','selective'),'Forward settings changed')
+    rules=balance_rules(m,targets,canary)
+    chain='AWG_DNAT_'+dev
+    path=RUN/'balance.json'
+    b=obj(path,{})
+    jump=tagged(['-i',nic,'-j',CHAIN])
+    pre=list_rules('PREROUTING')
+    own=['-A','PREROUTING']+jump
+    primary=['-A','PREROUTING','-i',nic,'-j',chain]
+    # Only use a known stock policy. If the primary is being restarted leave
+    # the last validated forwarding policy in place for healthy auxiliaries.
+    if primary not in pre:
+        if not b or own not in pre: return
+        require(b.get('policy')==balance_rules(m,[]),'Primary policy unavailable')
+    else:
+        orig=list_rules(chain)
+        prefix=['-A',chain]
+        pool=m.get('PORTS') or m['PORT']
+        match=['-m','multiport','--dports',m['FWD_PORTS']] if m['FWD_MODE']=='selective' else []
+        expected=[prefix+['-p',p,'-m','multiport','--dports',ports,'-j','RETURN']
+                  for p,ports in [('udp',pool),('tcp',m['KEEP_TCP_PORTS'])]]
+        expected += [prefix+['-p',p]+match+['-j','DNAT','--to-destination',m['PEER_ADDR']] for p in ['tcp','udp']]
+        require(orig==expected,'Non-stock forwarding rules. Automatic balancing skipped.')
+    if not b:
+        require(ipt('nat','-S',CHAIN,soft=True) is None and own not in pre,'Unmanaged NP5_BAL chain')
+        save(path,{'jump':jump})
+    in_place = own in pre and (primary not in pre or pre.index(own)+1==pre.index(primary))
+    if in_place and b.get('rules')==rules and len(list_rules(CHAIN))==len(rules): return
+    body=['*nat',f':{CHAIN} - [0:0]',f'-F {CHAIN}']+rules
+    if not in_place:
+        if own in pre:
+            body.append('-D PREROUTING '+' '.join(jump))
+            pre.remove(own)
+        body.append('-I PREROUTING %d '%(1+pre.index(primary))+' '.join(jump))
+    body+=['COMMIT','']
+    text='\n'.join(body)
+    cmd('iptables-restore','-w','3','--noflush','--test',data=text)
+    cmd('iptables-restore','-w','3','--noflush',data=text)
+    save(path,{'jump':jump,'rules':rules,'policy':balance_rules(m,[])})
+    log('New connections: '+str(targets)+' (None = unchanged primary)')
+
+# Local keys persist across reboots. Only public keys and bounded status are
+# exchanged via the already authenticated and encrypted primary interface.
+def aux_keys(dev):
+    pairs=[]
+    for i in range(1,4):
+        path=STORE/f'{dev}.{i}.key'
+        if not path.exists(): atomic(path,cmd('awg','genkey')+'\n')
+        priv=read(path)
+        require(key(priv),'Invalid local auxiliary key')
+        pub=cmd('awg','pubkey',data=priv+'\n')
+        require(key(pub),'Invalid generated public key')
+        pairs.append((priv,pub))
+    return pairs
+
+def digest(secret,label):
+    return hmac.digest(secret,b'Netplas/5.0/'+label.encode(),'sha256')
+
+def encode(secret,msg):
+    body=json.dumps(msg,separators=(',',':'),sort_keys=True).encode()
+    return hmac.digest(digest(secret,'control'),body,'sha256')+body
+
+def decode(secret,packet,role,previous,now):
+    if not 64<len(packet)<1200: return None
+    if not hmac.compare_digest(packet[:32],hmac.digest(digest(secret,'control'),packet[32:],'sha256')):
+        return None
+    try:
+        m=json.loads(packet[32:])
+        if m['v']!=1 or m['role']!=('iran' if role=='foreign' else 'foreign'): return None
+        if not all(type(m[k]) is int and a<=m[k]<=b for k,a,b in [
+                ('time',max(now-60000,previous+1),now+60000),('want',1,4),
+                ('ready',0,7),('mtu',576,1500),('peak',0,100),('avg',0,100),('busy',0,1)]): return None
+        if not isinstance(m['keys'],list) or len(m['keys'])!=3 or not all(key(x) for x in m['keys']): return None
+        if len(set(m['keys']))!=3: return None
+        return m
+    except (UnicodeError,ValueError,TypeError,KeyError):
+        return None
+
+class Channel:
+    def __init__(self,a):
+        self.a=a
+        self.sock=None
+        self.last=0
+        self.index=''
+        self.packet={}
+        self.seen=0
+    def open(self):
+        a=self.a
+        index=read(SYS/a.dev/'ifindex')
+        if not index or index!=self.index:
+            if self.sock: self.sock.close()
+            self.sock=None
+            self.index=index
+        if not index: return
+        if self.sock is None:
+            add_rule('filter','INPUT',['-i',a.dev,'-s',a.peer,'-d',a.local,'-p','udp',
+                                     '--sport',str(CONTROL),'--dport',str(CONTROL),'-j','ACCEPT'])
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            try:
+                s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,a.dev.encode()+b'\0')
+                s.bind((a.local,CONTROL))
+                s.setblocking(False)
+                self.sock=s
+            except Exception:
+                s.close()
+                raise
+    def exchange(self):
+        a=self.a
+        try:
+            self.open()
+            if self.sock:
+                for _ in range(12):
+                    try: data,src=self.sock.recvfrom(1200)
+                    except BlockingIOError: break
+                    if src!=(a.peer,CONTROL): continue
+                    m=decode(a.secret,data,a.role,self.last,int(time.time()*1000))
+                    if m:
+                        self.packet=m
+                        self.last=m['time']
+                        self.seen=time.monotonic()
+                self.sock.sendto(encode(a.secret,a.advertisement()),(a.peer,CONTROL))
+        except OSError as e:
+            a.warn('Control channel: '+str(e))
+        return self.packet if time.monotonic()-self.seen<45 else {}
+
+def endpoint(dev):
+    row=(cmd('awg','show',dev,'endpoints',soft=True) or '').split()
+    if len(row)!=2 or ':' not in row[1]: return None
+    try: return str(ipaddress.IPv4Address(row[1].rsplit(':',1)[0]))
+    except ValueError: return None
+
+def slots(secret,reserved):
+    # The slot assignment must be identical at both ends, independent of host names.
+    result=[]
+    for n in range(1,4):
+        seed=digest(secret,'slot/'+str(n))
+        port=20000+int.from_bytes(seed[:2],'big')%40000
+        while port in reserved or port==CONTROL:
+            port=20000+(port-19999)%40000
+        reserved.add(port)
+        # Disjoint /30s in the upper half of 10.0.0.0/8, checked against local routes.
+        block=ipaddress.IPv4Network(('10.%d.%d.%d'%(240+n,seed[2],seed[3]&252),30))
+        result.append((n,port,block))
+    return result
+
+def check_free(port,net):
+    for line in cmd('ip','-4','route','show','table','all').splitlines():
+        p=line.split()
+        if not p: continue
+        if p[0] in ('broadcast','local','unreachable','blackhole','throw','prohibit'): p=p[1:]
+        if not p or p[0]=='default': continue
+        try: route=ipaddress.IPv4Network(p[0],strict=False)
+        except ValueError: continue
+        require(not net.overlaps(route),'Auxiliary range conflicts with route '+p[0])
+    for f in CONF.glob('*.meta'):
+        m=fields(f)
+        require(str(port) not in (m.get('PORTS','')+','+m.get('PORT','')).split(','),'UDP port already reserved')
+    for f in (PROC/'net/udp',PROC/'net/udp6'):
+        for line in read(f).splitlines()[1:]:
+            require(int(line.split()[1].split(':')[1],16)!=port,'UDP port already in use')
+    for f in CONF.glob('*.conf'):
+        if f.name=='lb.conf': continue
+        require(fields(f).get('ListenPort')!=str(port),'UDP port in use by another configuration')
+
+def child_conf(a,lane,pub,host):
+    require(key(pub),'Invalid peer key')
+    psk=base64.b64encode(digest(a.secret,'child-psk/'+str(lane.i))).decode()
+    lines=['[Interface]','PrivateKey = '+a.keys[lane.i-1][0],'ListenPort = '+str(lane.port)]
+    for k in ('Jc','Jmin','Jmax','S1','S2','S3','S4','H1','H2','H3','H4'):
+        if k not in a.c: continue
+        require(re.fullmatch(r'\d{1,10}',a.c[k]),'Unsupported profile '+k)
+        lines.append(k+' = '+a.c[k])
+    lines+=['[Peer]','PublicKey = '+pub,'PresharedKey = '+psk,'AllowedIPs = '+lane.peer+'/32']
+    if a.iran:
+        lines+=['Endpoint = '+str(ipaddress.IPv4Address(host))+':'+str(lane.port),'PersistentKeepalive = 25']
+    return '\n'.join(lines)+'\n'
+
+def owned(name):
+    return bool(re.fullmatch(r'np5p[1-3]',name) and read(SYS/name/'ifalias')=='netplas5:'+name)
+
+def clear_link(name):
+    if owned(name): cmd('ip','link','del','dev',name)
+
+class Health:
+    def __init__(self,ready=False):
+        self.ok=ready
+        self.good=self.bad=0
+    def update(self,passed):
+        self.good=self.good+1 if passed else 0
+        self.bad=0 if passed else self.bad+1
+        if self.good>=2: self.ok=True
+        if self.bad>=3: self.ok=False
+
+class Lane:
+    def __init__(self,a,i,port,block):
+        self.a,self.i,self.port,self.block=a,i,port,block
+        self.dev='np5p'+str(i)
+        self.local,self.peer=(str(block[2]),str(block[1])) if a.iran else (str(block[1]),str(block[2]))
+        self.health=Health()
+        self.created=False
+        self.approved=False
+        self.next_try=0
+        self.pub=''
+        self.rtt=None
+        self.reason='unused'
+    def firewall(self,host):
+        a=self.a
+        # The public exception applies only to the actual primary endpoint, never to the control channel.
+        if not a.iran:
+            add_rule('filter','INPUT',['-i',a.nic,'-s',host,'-p','udp','--dport',str(self.port),'-j','ACCEPT'])
+        add_rule('filter','INPUT',['-i',self.dev,'-s',self.peer,'-d',self.local,'-p','icmp','-j','ACCEPT'])
+        if a.iran:
+            add_rule('nat','POSTROUTING',['-o',self.dev,'-d',self.peer,'-j','SNAT','--to-source',self.local])
+            add_rule('filter','FORWARD',['-i',a.nic,'-o',self.dev,'-d',self.peer,'-m','conntrack',
+                                       '--ctstate','DNAT','-j','ACCEPT'])
+            add_rule('filter','FORWARD',['-o',a.nic,'-i',self.dev,'-s',self.peer,'-m','conntrack',
+                                       '--ctstate','ESTABLISHED,RELATED','-j','ACCEPT'])
+            add_rule('mangle','FORWARD',['-o',self.dev,'-p','tcp','--tcp-flags','SYN,RST','SYN',
+                                          '-j','TCPMSS','--clamp-mss-to-pmtu'])
+        else:
+            # Keep destination for services bound specifically to the original .1.
+            # No INPUT allow for services. Their existing filtering still applies.
+            for proto in ('tcp','udp'):
+                add_rule('nat','PREROUTING',['-i',self.dev,'-s',self.peer,'-d',self.local,'-p',proto,
+                                              '-j','DNAT','--to-destination',a.local])
+    def create(self,pub):
+        host=endpoint(self.a.dev)
+        require(host,'Waiting for the primary endpoint')
+        require(not (SYS/self.dev).exists(),'Interface name already taken')
+        check_free(self.port,self.block)
+        config=child_conf(self.a,self,pub,host)
+        cmd('ip','link','add','dev',self.dev,'type','amneziawg')
+        try:
+            cmd('ip','link','set','dev',self.dev,'alias','netplas5:'+self.dev)
+            cmd('awg','setconf',self.dev,'/dev/stdin',data=config)
+            require(cmd('awg','show',self.dev,'listen-port')==str(self.port),'Incorrect UDP port')
+            cmd('ip','-4','addr','add',self.local+'/30','dev',self.dev)
+            self.firewall(host)
+            cmd('ip','link','set','dev',self.dev,'mtu',self.a.mtu,'up')
+        except Exception:
+            cmd('ip','link','del','dev',self.dev,soft=True)
+            raise
+        self.pub=pub
+        self.created=True
+        self.approved=False
+        self.reason='probing'
+        log(f'{self.dev} prepared, UDP {self.port}; awaiting bidirectional health')
+    def tick(self,pub,want):
+        a=self.a
+        if self.created and not owned(self.dev):
+            self.created=False
+            self.approved=False
+            self.health=Health()
+        if not self.created and want and pub and time.monotonic()>=self.next_try:
+            self.next_try=time.monotonic()+300
+            try:
+                self.create(pub)
+            except (Problem,OSError) as exc:
+                self.reason=str(exc)
+                a.warn(self.dev+' '+self.reason)
+        if not self.created: return
+        if pub and pub!=self.pub:
+            self.health=Health()
+            self.reason='peer key changed; re-enrol needed'
+            return
+        self.rtt=ping(self.dev,self.peer,self.a.mtu)
+        self.health.update(self.rtt is not None)
+        self.reason='healthy' if self.health.ok else 'waiting for path or UDP firewall'
+
+# Compare short windows with similar packet rates. Only one experiment runs at
+# a time. Persistent decisions are re-tested after reboot against the new NIC.
+def summarize(rows):
+    out={k:round(statistics.mean(r[k] for r in rows),3)
+         for k in ('peak','avg','soft','steal','mbps','pps','drop','netdrop','squeeze','loss')}
+    times=[x['rtt'] for x in rows if x['rtt'] is not None]
+    out['rtt']=statistics.median(times) if times else 9999
+    return out
+
+def pressure(b):
+    return b['pps']>=2500 and b['steal']<8 and (
+        (b['peak']>=90 and b['peak']-b['avg']>=10) or b['soft']>=80 or
+        (b['peak']>=93 and b['avg']>=80) or (b['peak']>=80 and b['squeeze']>5))
+
+def judgement(b,n):
+    if (n['loss']>b['loss']+.15 or n['drop']>max(5,b['drop']*2+2) or
+        n['rtt']>max(b['rtt']*1.4,b['rtt']+12) or n['squeeze']>max(10,b['squeeze']*2+5)):
+        return 'regression'
+    if not (.78 <= n['pps']/max(1,b['pps']) <= 1.22 and .78 <= n['mbps']/max(1,b['mbps']) <= 1.22):
+        return 'unmatched'
+    if (n['avg']>b['avg']+4 or n['peak']>b['peak']+4 or
+        (n['mbps']<b['mbps']*.87 and n['pps']>=b['pps']*.96)):
+        return 'regression'
+    if (n['peak']<=b['peak']-4 or n['avg']<=b['avg']-3 or
+            (b['squeeze']>5 and n['squeeze']<b['squeeze']*.5)):
+        return 'keep'
+    return 'inconclusive'
+
+def proposals(nic,dev,b):
+    ids=cpus()
+    if len(ids)<2: return
+    full=mask(ids)
+    rx=queues(nic,'rx')
+    tx=queues(nic,'tx')
+    def cpuset(qs,field,values):
+        out={}
+        for q,value in zip(qs,values):
+            path=q/field
+            cur=read(path)
+            if not cur or not os.access(path,os.W_OK): return {}
+            # Preserve explicit subsets from another administrator.
+            if int(cur.replace(',',''),16) not in (0,int(full.replace(',',''),16)): return {}
+            if int(cur.replace(',',''),16)!=int(value.replace(',',''),16):
+                out[str(path)]=value
+        return out
+    tunnel=queues(dev,'rx')
+    yield 'RPS-primary',cpuset(tunnel,'rps_cpus',[full]*len(tunnel))
+    if len(rx)<len(ids) or b['soft']>=60:
+        yield 'RPS-NIC',cpuset(rx,'rps_cpus',[full]*len(rx))
+    if 1<len(tx)<=len(ids) and all(int(read(q/'xps_cpus','0').replace(',',''),16)==0 for q in tx):
+        yield 'XPS',cpuset(tx,'xps_cpus',[mask(ids[i::len(tx)]) for i in range(len(tx))])
+    entries=int(read(GLOBAL/'rps_sock_flow_entries','0'))
+    if entries and rx and all(read(q/'rps_flow_cnt')=='0' and
+            int(read(q/'rps_cpus','0').replace(',',''),16)>0 for q in rx):
+        per=min(8192,entries//len(rx))
+        if per>=256: yield 'RFS',{str(q/'rps_flow_cnt'):str(per) for q in rx}
+    if b['squeeze']>=1:
+        for name,limit in [('netdev_budget',600),('netdev_budget_usecs',6000)]:
+            v=int(read(GLOBAL/name,'0'))
+            if 0<v<limit:
+                yield name,{str(GLOBAL/name):str(min(v*2,limit))}
+    if b.get('netdrop',0)>0:
+        v=int(read(GLOBAL/'netdev_max_backlog','0'))
+        if 0<v<16384: yield 'backlog',{str(GLOBAL/'netdev_max_backlog'):str(min(v*2,16384))}
+    if b['soft']>=50 and shutil.which('ethtool'):
+        for flag in ('gro','gso'):
+            k='feature:'+nic+':'+flag
+            if setting(k)=='off':
+                yield 'enable-'+flag,{k:'on'}
+    # Leave managed IRQs and any user-defined pinning alone.
+    if len(rx)>1 and cmd('systemctl','is-active','irqbalance',soft=True) is None:
+        irqs={}
+        for line in read(PROC/'interrupts').splitlines():
+            match=re.search(r'^\s*(\d+):.*\s'+re.escape(nic)+r'-(?:rxtx|rx)-(\d+)$',line)
+            if match:
+                irq,idx=map(int,match.groups())
+                p=PROC/'irq'/str(irq)/'smp_affinity_list'
+                if read(p)==read(Path('/sys/devices/system/cpu/online')) and os.access(p,os.W_OK):
+                    irqs[str(p)]=str(ids[idx%len(ids)])
+        if len(irqs)==len(rx): yield 'IRQ-spread',irqs
+
+def setting(k):
+    if not k.startswith('feature:'): return read(Path(k))
+    _,nic,flag=k.split(':')
+    name={'gro':'generic-receive-offload','gso':'generic-segmentation-offload'}[flag]
+    output=cmd('ethtool','-k',nic,soft=True) or ''
+    state=re.search('^'+name+r': (on|off)$',output,re.M)
+    return state[1] if state else ''
+
+def write_setting(k,value):
+    if k.startswith('feature:'):
+        _,nic,flag=k.split(':')
+        require(flag in ('gro','gso') and value in ('on','off'),'Invalid offload setting')
+        cmd('ethtool','-K',nic,flag,value)
+    else:
+        Path(k).write_text(value+'\n')
+
+def same(k,a,b):
+    if k.endswith(('_cpus','_mask')):
+        return bool(a and b) and int(a.replace(',',''),16)==int(b.replace(',',''),16)
+    return a==b
+
+def undo_keys(paths=None):
+    f=RUN/'undo.json'
+    undo=obj(f,{})
+    failed=[]
+    for k,entry in list(undo.items())[::-1]:
+        if paths is not None and k not in paths: continue
+        try:
+            current=setting(k)
+            if k.startswith('feature:') and (SYS/k.split(':')[1]).exists():
+                require(current,'Cannot confirm '+k)
+            if current and same(k,current,entry['new']):
+                write_setting(k,entry['old'])
+                require(same(k,setting(k),entry['old']),'Cannot restore '+k)
+            elif current and not same(k,current,entry['old']):
+                log('External setting retained: '+k)
+            del undo[k]
+        except (Problem,OSError):
+            failed.append(k)
+    save(f,undo)
+    require(not failed,'Rollback pending: '+str(failed))
+
+def change(batch):
+    f=RUN/'undo.json'
+    previous=obj(f,{})
+    require(not set(batch).intersection(previous),'Trial overlaps another decision')
+    for k,v in batch.items():
+        old=setting(k)
+        require(old,'Setting not readable: '+k)
+        previous[k]=dict(old=old,new=v)
+    save(f,previous)
+    try:
+        for k,v in batch.items():
+            write_setting(k,v)
+            require(same(k,setting(k),v),'Driver rejected '+k)
+    except Exception:
+        undo_keys(batch)
+        raise
+
+def measure_mtu(dev,host,padding,base_mtu):
+    # IPv4 overhead + worst-case alignment + S4. Require the physical path to
+    # ACK DF twice; filtered ICMP or unsupported path means keep existing MTU.
+    for mtu in (1400,1360,1320):
+        if mtu<=base_mtu: break
+        outer=((mtu+15)//16)*16+60+padding
+        if outer>int(read(SYS/dev/'mtu','0')): continue
+        if all(ping(dev,host,outer) is not None for _ in range(2)): return mtu
+    return base_mtu
+
+def set_mtu(dev,value):
+    require(576<=value<=1500,'Out of bounds MTU')
+    marker=RUN/'mtu.json'
+    if not marker.exists():
+        save(marker,{'dev':dev,'old':int(read(SYS/dev/'mtu')),'new':value})
+    else:
+        record=obj(marker,{})
+        record['new']=value
+        save(marker,record)
+    cmd('ip','link','set','dev',dev,'mtu',value)
+    for i in range(1,4):
+        name='np5p'+str(i)
+        if owned(name): cmd('ip','link','set','dev',name,'mtu',value)
+    if value==obj(marker,{})['old']: marker.unlink(missing_ok=True)
+
+def cleanup():
+    if not RUN.exists(): return
+    # If detaching fails, do not strand a live DNAT target by removing its route.
+    unhook()
+    if (RUN/'mtu.json').exists():
+        m=obj(RUN/'mtu.json',{})
+        if read(SYS/m['dev']/'mtu')==str(m['new']): set_mtu(m['dev'],m['old'])
+        (RUN/'mtu.json').unlink(missing_ok=True)
+    undo_keys()
+    for i in range(1,4): clear_link('np5p'+str(i))
+    remove_rules()
+    for name in ['undo.json','status.json','drain']:
+        (RUN/name).unlink(missing_ok=True)
+
+def audit(action,trial,result,after=None):
+    info=dict(timestamp=time.strftime('%FT%T%z'),action=action,result=result)
+    if trial:
+        info.update(before=trial['before'],after=after)
+    log(json.dumps(info,sort_keys=True))
+    file=STORE/'history.json'
+    save(file,(obj(file,[])+[info])[-40:])
+
+class Agent:
+    def __init__(self,dev):
+        self.dev=dev
+        self.m,self.c,self.role,self.nic,self.local,self.peer=base(dev)
+        self.iran=self.role=='iran'
+        self.secret=base64.b64decode(self.c['PresharedKey'])
+        self.keys=aux_keys(dev)
+        self.channel=Channel(self)
+        self.original=int(read(SYS/dev/'mtu'))
+        self.mtu=self.original
+        self.intent=self.mtu
+        self.limit=min(4,len(cpus()))
+        reserved=set(map(int,(self.m.get('PORTS') or self.m['PORT']).split(',')))
+        self.lanes=[Lane(self,*s) for s in slots(self.secret,reserved)]
+        self.primary=Health(True)
+        self.rows=collections.deque(maxlen=12)
+        self.recent=collections.deque(maxlen=30)
+        self.other={}
+        self.target=1
+        self.active=[dev]
+        self.trial=None
+        self.tried={}
+        self.cool=0
+        self.quiet=0
+        self.now=time.monotonic()
+        self.start=self.now
+        self.action='Baseline'
+        self.alerts={}
+        self.last_sync=0
+        self.accepted=[]
+        self.last_measurement={'peak':0,'avg':0}
+        self.remote_peak=collections.deque(maxlen=6)
+        self.stamp=0
+        self.prev=snapshot()
+    def warn(self,s):
+        if self.now-self.alerts.get(s,-600)>120:
+            log(s)
+            self.alerts[s]=self.now
+        self.action=s
+    def advertisement(self):
+        r=self.last_measurement
+        return dict(v=1,role=self.role,time=int(time.time()*1000),keys=[pair[1] for pair in self.keys],
+                    want=self.target,ready=sum(1<<(x.i-1) for x in self.lanes if x.health.ok),
+                    mtu=self.intent if self.iran else self.mtu,peak=int(r['peak']),avg=int(r['avg']),
+                    busy=int(bool(self.trial)))
+    def coordinate(self):
+        peer=self.other
+        if peer and peer['time']!=self.stamp:
+            if peer['peak']>0: self.remote_peak.append((peer['peak'],peer['avg']))
+            self.stamp=peer['time']
+        if not peer: self.remote_peak.clear()
+        if not self.iran and peer:
+            self.target=peer['want']
+        # Only mirror a small, locally permitted set. The foreign agent never
+        # consumes remote commands, configuration fragments, paths or addresses.
+        if not self.iran:
+            requested=peer.get('mtu',self.original)
+            if requested not in (1320,1360,1400) or requested<self.original: requested=self.original
+            if requested+60+int(self.c.get('S4',0))+15>int(read(SYS/self.nic/'mtu','0')):
+                requested=self.original
+            if requested!=self.mtu and (SYS/self.dev).exists():
+                set_mtu(self.dev,requested)
+                self.mtu=requested
+        if self.iran and self.intent!=self.mtu and peer.get('mtu')==self.intent:
+            set_mtu(self.dev,self.intent)
+            self.mtu=self.intent
+        if self.mtu!=self.original and (not peer or (self.iran and peer['mtu']!=self.mtu)):
+            self.intent=self.original
+            if (SYS/self.dev).exists(): set_mtu(self.dev,self.original)
+            self.mtu=self.original
+        if self.mtu!=self.original and (SYS/self.dev).exists() and read(SYS/self.dev/'mtu')!=str(self.mtu):
+            set_mtu(self.dev,self.mtu)
+        for lane in self.lanes:
+            pub=peer['keys'][lane.i-1] if peer else None
+            lane.tick(pub,lane.i<self.target)
+    def distribute(self,force=False):
+        if not self.iran: return
+        allowed=[x for x in self.lanes if x.health.ok and
+                 ((not self.other and x.approved) or
+                  (self.other and self.other['ready'] & (1<<(x.i-1))))]
+        # A primary outage may interrupt heartbeats. Keep locally verified paths.
+        if not self.other and self.primary.ok and self.now-self.channel.seen>60:
+            allowed=[]
+        paths=[x for x in allowed if x.i<self.target]
+        if not self.primary.ok:
+            paths=[x for x in paths if x.approved] or [x for x in allowed if x.approved][:1]
+        # Assign approximately one new tracked connection in twenty to the
+        # candidate. Carry all other traffic over the previous healthy set.
+        trial=self.trial
+        canary=False
+        if trial and trial['name'].startswith('capacity') and not trial.get('promoted'):
+            candidate=self.lanes[trial['target']-1]
+            if candidate in paths:
+                paths.remove(candidate)
+                if self.primary.ok and self.target>trial['target'] and len(paths)==trial['target']-1:
+                    paths.insert(0,candidate)
+                    canary=True
+        targets=[x.peer for x in paths]
+        if self.primary.ok or not paths: targets.append(None)
+        new=[x.dev for x in paths]+([self.dev] if None in targets else [])
+        if force or new!=self.active or self.now-self.last_sync>25:
+            try: balance(self.dev,self.nic,targets,canary)
+            except Problem as e:
+                unhook()
+                self.active=[self.dev]
+                self.warn('Baseline retained: '+str(e))
+                return
+            if paths and not (RUN/'balance.json').exists(): return
+            self.active=new
+            self.last_sync=self.now
+    def begin(self,name,b,changes=None):
+        self.trial=dict(name=name,start=self.now,before=b,changes=changes or {},target=self.target,
+                        after=[],remote=list(self.remote_peak),ready=None)
+        self.tried[name]=self.now+3600
+        self.action='Testing '+name
+        log(self.action)
+    def rollback(self,t):
+        if t['name'].startswith('capacity'):
+            self.lanes[t['target']-1].approved=False
+            self.target=t['target']
+            self.distribute(True)
+        elif t['name']=='MTU':
+            self.intent=self.original
+            if (SYS/self.dev).exists(): set_mtu(self.dev,self.original)
+            self.mtu=self.original
+        elif t['changes']:
+            undo_keys(t['changes'])
+    def finish(self,result,after=None):
+        t=self.trial
+        if result!='keep': self.rollback(t)
+        else:
+            if t['name'].startswith('capacity'):
+                self.lanes[t['target']-1].approved=True
+            t['until']=self.now+180
+            self.accepted.append(t)
+        self.action=t['name']+' '+result
+        audit(t['name'],t,result,after)
+        self.trial=None
+        self.cool=self.now+120
+        self.rows.clear()
+    def evaluate(self,r):
+        t=self.trial
+        name=t['name']
+        if not self.other or self.primary.bad>=2 or (RUN/'drain').exists():
+            return self.finish('health rollback')
+        available=True
+        if name.startswith('capacity'):
+            available=len(self.active)==self.target and self.primary.ok
+        if name=='MTU':
+            available=self.mtu==self.intent and self.intent!=self.original and self.other['mtu']==self.intent
+            if available and ping(self.dev,self.peer,self.mtu) is None:
+                return self.finish('MTU probe failed')
+        if not available:
+            if t['ready'] is not None or self.now-t['start']>=120: self.finish('path not ready')
+            return
+        if t['ready'] is None:
+            t['ready']=self.now
+            return
+        if name.startswith('capacity') and not t.get('promoted'):
+            lane=self.lanes[t['target']-1]
+            traffic=r['rates'].get(lane.dev,[0]*6)
+            # Pings and keepalives alone cannot count as two-way application data.
+            if min(traffic[2:4])>=3 and min(traffic[:2])>=.004:
+                t['verified']=t.get('verified',0)+1
+            if t.get('verified',0)>=2:
+                t['promoted']=True
+                t['ready']=self.now
+                self.distribute(True)
+                self.action='Two-way sample verified; testing full split'
+            elif self.now-t['ready']>=90:
+                self.finish('no bidirectional application traffic')
+            return
+        if self.now-t['ready']<20: return
+        t['after'].append(r)
+        if len(t['after'])<3: return
+        after=summarize(t['after'][-6:])
+        decision=judgement(t['before'],after)
+        if decision=='regression': return self.finish(decision,after)
+        if len(t['after'])<6: return
+        if decision=='unmatched' and self.now-t['ready']<150: return
+        if name.startswith('capacity'):
+            # No credit for a lane that only carries keepalives / probes.
+            name2=self.lanes[self.target-2].dev
+            used=statistics.mean(sum(x['rates'].get(name2,[0,0])[:2]) for x in t['after'][-6:])
+            if used<max(0.1,after['mbps']*.01): decision='no meaningful traffic on new lane'
+            elif decision in ('keep','inconclusive') and t['remote'] and self.remote_peak:
+                p=statistics.mean(x[0] for x in self.remote_peak)-statistics.mean(x[0] for x in t['remote'])
+                if p>5: decision='peer regression'
+                elif p<=-5: decision='keep'
+        self.finish(decision,after)
+    def decide(self,r):
+        if self.trial: return self.evaluate(r)
+        if len(self.rows)<6: return
+        b=summarize(list(self.rows)[-6:])
+        if self.accepted:
+            last=self.accepted[-1]
+            if (not last['name'].startswith('capacity') or b['loss']==0) and self.now<last['until'] and judgement(last['before'],b)=='regression':
+                self.rollback(last)
+                self.accepted.pop()
+                self.cool=self.now+300
+                self.action=last['name']+' post-trial rollback'
+                audit(self.action,last,'rollback',b)
+                self.rows.clear()
+                return
+        if not self.other or not self.primary.ok or self.other['busy'] or self.now<self.cool: return
+        if b['loss'] or b['steal']>8 or self.other['mtu']!=self.mtu: return
+        peer_hot=(len(self.remote_peak)>=5 and
+                  sum(p>=90 and p-a>=10 for p,a in self.remote_peak)>=4)
+        hot=pressure(b)
+        if self.iran and self.target>1:
+            if not peer_hot and b['peak']<50 and self.other['peak']<55:
+                self.quiet+=1
+                if self.quiet>=90:
+                    self.target-=1
+                    self.distribute(True)
+                    self.quiet=0
+                    self.cool=self.now+300
+                    self.action='Draining surplus path for new connections'
+                    audit(self.action,None,'low demand')
+                    return
+            else: self.quiet=0
+        # Separate time slots avoid simultaneous tests when both hosts are busy.
+        # Iran always gets the first minute of sustained demand.
+        if not self.iran and (self.now-self.start<110 or int(time.time())%300<200): return
+        if self.iran and int(time.time())%300>=185: return
+        if self.iran and self.target<self.limit and (hot or peer_hot) and b['pps']>=2500:
+            label='capacity-'+str(self.target+1)
+            if self.now>=self.tried.get(label,0) and len(self.active)==self.target:
+                self.begin(label,b)
+                self.target+=1
+                return
+        if not hot: return
+        if self.iran and self.now>=self.tried.get('MTU',0) and self.mtu==self.original:
+            self.tried['MTU']=self.now+21600
+            host=endpoint(self.dev)
+            if host:
+                v=measure_mtu(self.nic,host,int(self.c.get('S4',0)),self.original)
+                if v>self.original:
+                    self.begin('MTU',b)
+                    self.intent=v
+                    return
+                self.warn('No larger verified IPv4 path MTU; kept original')
+        for label,changes in proposals(self.nic,self.dev,b):
+            if not changes or self.now<self.tried.get(label,0): continue
+            self.begin(label,b,changes)
+            try: change(changes)
+            except (Problem,OSError) as exc:
+                self.warn(str(exc))
+                self.finish('unsupported')
+            return
+    def step(self):
+        self.now=time.monotonic()
+        if (CONF/'lb.conf').exists() and self.iran:
+            raise Problem('Manual balance detected, relinquishing control')
+        if not (CONF/(self.dev+'.meta')).exists():
+            raise Problem('Primary removed')
+        if read(SYS/self.dev/'ifindex'):
+            new_m,new_c,role,nic,addr,peer=base(self.dev)
+            if (role,nic,addr,peer,new_c['PresharedKey'],new_c['PublicKey'])!=(
+                    self.role,self.nic,self.local,self.peer,self.c['PresharedKey'],self.c['PublicKey']):
+                raise Problem('Primary identity changed. Re-enrol automatic mode.')
+        rtt=ping(self.dev,self.peer)
+        self.primary.update(rtt is not None)
+        cur=snapshot()
+        r=sample(self.prev,cur,self.nic,self.dev,rtt)
+        self.prev=cur
+        self.rows.append(r)
+        self.last_measurement=r
+        self.recent.append(r['loss'])
+        self.other=self.channel.exchange()
+        self.coordinate()
+        if (RUN/'drain').exists():
+            if self.trial: self.finish('draining')
+            if self.iran: unhook()
+            self.target=1
+            self.active=[self.dev]
+            self.action='Draining; primary only'
+        else:
+            self.distribute()
+            self.decide(r)
+        state=dict(dev=self.dev,time=time.strftime('%F %T'),target=self.target,paired=bool(self.other),
+                   active=self.active if self.iran else 'managed by Iran',action=self.action,
+                   trial=self.trial['name'] if self.trial else '-',sample=r,
+                   loss_pct=round(100*sum(self.recent)/len(self.recent),2),
+                   lanes={x.dev:dict(udp=x.port,state=x.reason,rtt=x.rtt) for x in self.lanes})
+        if self.iran:
+            for x in self.lanes:
+                entry=state['lanes'][x.dev]
+                entry['approved']=x.approved
+                entry['assigned']=x.dev in self.active
+        save(RUN/'status.json',state)
+
+def check(dev):
+    m,c,role,nic,addr,peer=base(dev)
+    require(sys.version_info>=(3,8),'Need Python 3.8+')
+    for exe in ['ip','ping','awg','iptables','iptables-restore','systemctl']:
+        require(shutil.which(exe),'Missing '+exe)
+    require(Path('/run/systemd/system').is_dir(),'Auto mode needs systemd')
+    require((SYS/dev).is_dir() and cmd('awg','show',dev,'peers')==c['PublicKey'],
+            'Primary not up with the expected peer')
+    require(' '+addr+'/30 ' in cmd('ip','-4','-o','addr','show','dev',dev),'Primary address mismatch')
+    require(read(PROC/'sys/net/ipv4/ip_forward')=='1','IPv4 forwarding is disabled')
+    require(576<=int(read(SYS/dev/'mtu'))<=1500,'Unsupported primary MTU')
+    require((Path('/sys/module/amneziawg').exists() or
+            'amneziawg' in cmd('ip','-d','link','show','dev',dev)),'Auto mode requires kernel AmneziaWG')
+    ipt('nat','-S','PREROUTING')
+    if role=='iran':
+        ipt('nat','-S','AWG_DNAT_'+dev)
+        require(ipt('nat','-S','AWG_LB',soft=True) is None,'Existing manual AWG_LB; refusing overlap')
+        require(not (RUN/'balance.json').exists() or (RUN/'status.json').exists(),'Recovery required: --restore')
+        ssh=os.environ.get('SSH_CONNECTION','').split()
+        if len(ssh)==4:
+            require(covers(m['KEEP_TCP_PORTS'],int(ssh[3])) or
+                    (m['FWD_MODE']=='selective' and not covers(m['FWD_PORTS'],int(ssh[3]))),
+                    'Current management port is not protected by base forwarding rules')
+    print('Primary present:',role,dev,nic,'| No base restart required')
+    ports=slots(base64.b64decode(c['PresharedKey']),set(map(int,(m.get('PORTS') or m['PORT']).split(','))))
+    print('Reserved candidate UDP ports (only on demand):',', '.join(str(x[1]) for x in ports))
+    if ping(dev,peer) is None:
+        print('Waiting for peer ICMP. Automatic trials require a working primary on both sides.')
+
+def watchdog():
+    name=os.environ.get('NOTIFY_SOCKET')
+    if name:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:
+            s.sendto(b'WATCHDOG=1',('\0'+name[1:] if name.startswith('@') else name))
+
+def serve(dev):
+    cleanup()
+    def stop(signum,frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM,stop)
+    watchdog()
+    check(dev)
+    a=Agent(dev)
+    while True:
+        t=time.monotonic()
+        a.step()
+        watchdog()
+        time.sleep(max(.1,TICK-(time.monotonic()-t)))
+
+def selftest():
+    from types import SimpleNamespace
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    passed=[]
+    def ok(name,value):
+        require(bool(value),'FAILED: '+name)
+        passed.append(name)
+        print('OK',name)
+    def rejects(name,fn):
+        try: fn()
+        except (Problem,ValueError): ok(name,True); return
+        raise Problem('Accepted invalid input: '+name)
+    ok('5 vCPU mask',mask(range(5))=='1f')
+    ok('sparse and >32 CPUs',mask([0,31,34])=='4,80000001')
+    ok('port range',covers(portlist('22,80,400:450'),443))
+    rejects('reject invalid port',lambda:portlist('22,0'))
+    rejects('reject rule text',lambda:portlist('22 -j ACCEPT'))
+    h=Health()
+    for i in [True,True,False,False]: h.update(i)
+    ok('health hysteresis',h.ok)
+    h.update(False)
+    ok('drain after three failures',not h.ok)
+    b=dict(peak=95,avg=65,soft=66,steal=0,pps=153000,mbps=1000,loss=0,rtt=40,drop=.4,squeeze=0,netdrop=0)
+    ok('sustained load decision',pressure(b) and not pressure(dict(b,steal=12)))
+    for k,case in [('keep',dict(peak=79)),('unmatched',dict(mbps=550)),('regression',dict(peak=76,rtt=88)),
+                   ('regression',dict(loss=.2)),('regression',dict(drop=25)),('inconclusive',dict(peak=93))]:
+        ok(k+' '+str(case),judgement(b,dict(b,**case))==k)
+    m=dict(FWD_MODE='selective',FWD_PORTS='10000:11000,8080',KEEP_TCP_PORTS='22,443',PORTS='45000,45001')
+    rule=balance_rules(m,['10.241.0.1','10.242.0.1',None])
+    ok('keep and pool first',all('-j RETURN' in line for line in rule[:2]))
+    ok('selective DNAT only',all('--dports 10000:11000,8080' in line for line in rule[2:]))
+    ok('limited initial traffic','--every 20' in balance_rules(m,['10.241.0.1',None],True)[2])
+    ok('three-way connection split',len(rule)==6 and '--every 3' in rule[2] and '--every 2' in rule[3])
+    ok('primary outage fallback','statistic' not in balance_rules(m,['10.241.0.1'])[-1])
+    secret=bytes(range(32))
+    keys=[base64.b64encode(bytes([i])*32).decode() for i in range(1,7)]
+    a=dict(role='iran',v=1,keys=keys[:3],time=100001,peak=90,avg=60,busy=0,want=2,mtu=1280,ready=1)
+    data=encode(secret,a)
+    ok('authenticated peer',decode(secret,data,'foreign',0,100002)==a)
+    ok('wrong role rejected',not decode(secret,data,'iran',0,100002))
+    ok('replay rejected',not decode(secret,data,'foreign',100001,100002))
+    ok('tampering rejected',not decode(secret,data+b'!','foreign',0,100002))
+    ok('unsafe MTU rejected',not decode(secret,encode(secret,dict(a,mtu=9000)),'foreign',0,100002))
+    ok('out of range demand rejected',not decode(secret,encode(secret,dict(a,want=9)),'foreign',0,100002))
+    candidates=slots(secret,{45000,45001})
+    ok('distinct bounded candidates',len(set(x[1] for x in candidates))==3 and
+       all(x[1] not in {45000,45001} for x in candidates))
+    agent=SimpleNamespace(iran=True,keys=list(zip(keys[:3],keys[3:])),secret=secret,c={'S4':'12'})
+    lane=Lane(agent,*candidates[0])
+    cfg=child_conf(agent,lane,keys[3],'192.0.2.1')
+    agent.iran=False
+    rev=Lane(agent,*candidates[0])
+    ok('two ends agree on /30',rev.local==lane.peer and rev.peer==lane.local)
+    ok('key separation',keys[0] in cfg and keys[1] not in cfg and base64.b64encode(secret).decode() not in cfg)
+    with TemporaryDirectory() as d:
+        path=Path(d)/'q'
+        path.write_text('00\n')
+        with patch.dict(globals(),{'RUN':Path(d)}):
+            change({str(path):'1f'})
+            ok('write and journal',read(path)=='1f' and (Path(d)/'undo.json').exists())
+            undo_keys()
+            ok('restore',read(path)=='00')
+            change({str(path):'1f'})
+            path.write_text('a\n')
+            undo_keys()
+            ok('respect external override',read(path)=='a')
+    print(len(passed),'offline checks passed. No live tunnel or firewall actions.')
+
+def main():
+    args=sys.argv[1:]
+    require(args,'Missing command')
+    op=args[0]
+    if op=='selftest': return selftest()
+    if op=='history':
+        for event in obj(STORE/'history.json',[]): print(json.dumps(event))
+        return
+    if op in ('run','cleanup'):
+        RUN.mkdir(exist_ok=True,mode=0o700)
+        with (RUN/'lock').open('w') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            if op=='cleanup': cleanup()
+            else: serve(discover(read(STORE/'primary')))
+        return
+    dev=discover(args[1] if len(args)>1 and args[1] else (read(STORE/'primary') if op!='identify' else ''))
+    if op=='identify': print(dev)
+    elif op=='check': check(dev)
+    elif op in ('status','monitor'): inspect(dev,op=='monitor')
+    else: raise Problem('Unknown operation')
+
+if __name__=='__main__':
+    try: main()
+    except (Problem,OSError,ValueError,KeyError,IndexError) as exc:
+        print('Netplas:',exc if isinstance(exc,(Problem,OSError,KeyError)) else 'Invalid local configuration or counters',file=sys.stderr)
+        sys.exit(1)
+NETPLAS5_ENGINE
+}
+
+np_python() {
+  command -v python3 >/dev/null || die "Python 3.8+ required for this command."
+  np_engine | python3 -I - "$@"
+}
+
+np_unit() {
+  cat <<'NETPLAS5_UNIT'
+[Unit]
+Description=Netplas 5 automatic capacity and network trials
+After=network-online.target awg-rps.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -u /usr/local/lib/netplas5/engine.py run
+ExecStopPost=/usr/bin/python3 -I -u /usr/local/lib/netplas5/engine.py cleanup
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=90
+NotifyAccess=main
+WatchdogSec=100
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=-/etc/amnezia/amneziawg
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
+NETPLAS5_UNIT
+}
+
+np_pre() {
+  local need=()
+  [[ -d /run/systemd/system ]] || die "Automatic mode requires systemd. The legacy menu is still available."
+  [[ -x /usr/bin/python3 ]] || need+=(python3)
+  command -v ping >/dev/null || need+=(iputils-ping)
+  command -v ethtool >/dev/null || need+=(ethtool)
+  if (( ${#need[@]} )); then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${need[@]}" ||
+      die "Could not install required tools: ${need[*]}"
+  fi
+  /usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3,8))' ||
+    die "Python 3.8+ required."
+}
+
+np_install() (
+  set -e
+  np_pre
+  local dev current stage
+  dev=$(np_python identify "${1:-}") || exit 1
+  [[ "$dev" =~ ^awg[0-9]{1,3}$ ]] || exit 1
+  exec 8>/run/netplas5-install.lock
+  flock -n 8 || die "Another install or restore is running."
+  current=$(cat "$NP_STORE/primary" 2>/dev/null || true)
+  if [[ -f "$NP_UNIT" && ! -f "$NP_STORE/managed" ]]; then die "Another netplas5.service already exists."; fi
+  if [[ -n "$current" && "$current" != "$dev" && -e "$NP_UNIT" ]]; then die "Run --restore before changing the primary."; fi
+  np_python check "$dev" || exit 1
+  install -d -m 700 "$NP_ROOT" "$NP_STORE"
+  stage=$(mktemp -d "$NP_ROOT/stage.XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  np_engine > "$stage/engine.py"
+  np_unit > "$stage/netplas5.service"
+  /usr/bin/python3 -I -m py_compile "$stage/engine.py"
+  if systemctl is-active --quiet netplas5.service; then
+    if cmp -s "$stage/engine.py" "$NP_ROOT/engine.py" && cmp -s "$stage/netplas5.service" "$NP_UNIT"; then
+      systemctl enable netplas5.service
+      ok "Already running for $dev. No service restart."
+      exit 0
+    fi
+    die "Different automatic engine active. Drain and restore it before upgrading."
+  fi
+  touch "$NP_STORE/managed"
+  printf '%s\n' "$dev" > "$NP_STORE/primary.new"
+  mv -f "$NP_STORE/primary.new" "$NP_STORE/primary"
+  mv -f "$stage/engine.py" "$NP_ROOT/engine.py"
+  install -m 644 "$stage/netplas5.service" "$NP_UNIT.new"
+  mv -f "$NP_UNIT.new" "$NP_UNIT"
+  systemctl daemon-reload
+  if ! systemctl enable --now netplas5.service; then
+    systemctl disable --now netplas5.service || true
+    die "Start failed. See journalctl -u netplas5."
+  fi
+  for _ in {1..20}; do
+    if systemctl is-active --quiet netplas5.service && [[ -s "$NP_RUN/status.json" ]]; then
+      ok "Automatic mode started on $dev. Run the same command on the other host."
+      info "Use --status for pairing, trial results and UDP ports. --restore returns to the original tunnel."
+      exit 0
+    fi
+    sleep 1
+  done
+  systemctl disable --now netplas5.service || true
+  die "No first sample. Automatic service stopped. Check journalctl -u netplas5 -n 30."
+)
+
+np_restore() (
+  set -e
+  [[ -e "$NP_STORE/managed" ]] || { info "No automatic installation found."; exit 0; }
+  exec 8>/run/netplas5-install.lock
+  flock -n 8 || die "Another install or restore is running."
+  if [[ -e "$NP_UNIT" ]]; then
+    systemctl disable --now netplas5.service
+  fi
+  np_python cleanup
+  rm -f "$NP_UNIT" "$NP_STORE/primary"
+  systemctl daemon-reload
+  ok "Reverted automatic changes. Original tunnel, local auxiliary keys and history retained."
+)
+
+np_help() {
+  cat <<'HELP'
+Netplas 5.0-rc1 | Ubuntu + systemd + kernel AmneziaWG | original v4.9.1 menu retained
+  --self-test           Local tests, no root or network needed
+  --check [awg0]        Read-only preflight of an existing primary
+  --auto [awg0]         Start automatic mode once on each host (foreign first)
+  --status [awg0]       Host, CPU, queues, trial state, throughput and drops
+  --monitor [awg0]      Include a live two-second sample, no writes
+  --history             Last 40 local decisions, without keys
+  --drain               Stop new auxiliary assignments on Iran, keep links up
+  --resume              Resume automatic management after a drain
+  --restore             Stop auto and revert its live settings on this host
+  --new-foreign         Fresh primary, then pair using the printed token
+  --new-iran            Fresh primary from token. Use foreign option 3 to finish
+No arguments: menu. Do not mix option 14 with automatic management.
+HELP
+}
+
+FRESH=0
+case "${1:-}" in
+  --help|-h) np_help; exit 0 ;;
+  --self-test) np_python selftest; exit $? ;;
+esac
+[[ $EUID -eq 0 ]] || die "Run this script as root."
+case "${1:-}" in
+  --auto) np_install "${2:-}"; exit $? ;;
+  --check|--monitor|--status|--history) np_python "${1#--}" "${2:-}"; exit $? ;;
+  --drain|--resume)
+    systemctl is-active --quiet netplas5 || die "Automatic mode is not running."
+    if [[ "$1" == --drain ]]; then
+      touch "$NP_RUN/drain" || die "Cannot set drain mode."
+      info "Drain requested. Verify --status on Iran before maintenance."
+    else
+      rm -f "$NP_RUN/drain"; info "Resume requested."
+    fi
+    exit 0 ;;
+  --restore) np_restore; exit $? ;;
+  --new-foreign|--new-iran)
+    [[ -z "$(list_ifaces)" ]] || die "Existing installation detected. Use --auto instead."
+    FRESH=1
+    if [[ "$1" == --new-foreign ]]; then CHOICE=2; else CHOICE=1; fi ;;
+  '') ;;
+  *) np_help; exit 2 ;;
+esac
+
+if (( ! FRESH )); then
+detect_roles
+banner
+status_bar
+build_menu
+echo
+read -rp "  Select [0-19]: " CHOICE
+echo
+
+fi
+if [[ -f "$NP_UNIT" && -f "$NP_STORE/managed" ]]; then
+  case "$CHOICE" in
+    1|2|3|5|9|10|11|13|14|15) die "Automatic mode owns the live policy. Run --drain on Iran and --restore before manual changes." ;;
+  esac
+fi
+case "$CHOICE" in
+16) np_install ;;
+17) np_python status ;;
+18) np_restore ;;
+19) np_python history ;;
+2)
+  pick_new_iface
+  assign_subnet "${IFACE#awg}"
+  (( FRESH )) || ask_label
+  install_tools; setup_backend; sysctl_tuning
+  NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
+  FOREIGN_IP=$(pub_ip)
+  read -rp "Enter FOREIGN server public IP [${FOREIGN_IP:-none}]: " in_ip
+  FOREIGN_IP=${in_ip:-$FOREIGN_IP}
+  [[ "$FOREIGN_IP" =~ ^[A-Za-z0-9_.:-]+$ ]] || die "Valid foreign host required."
+
+  PRIV=$(awg genkey); FR_PUB=$(echo "$PRIV" | awg pubkey); PSK=$(awg genpsk)
+  ROT_OFFSET=0
+
+  if (( FRESH )); then rot=y; else read -rp "Enable daily port rotation (10 random ports, switch at 06:00 Iran time)? [Y/n]: " rot; fi
+  if [[ "${rot,,}" == "n" ]]; then
+    PORTS=""
+    DEF_PORT=$(rnd 20000 60000)
+    while port_in_use "$DEF_PORT"; do DEF_PORT=$(rnd 20000 60000); done
+    read -rp "AmneziaWG UDP port [random: ${DEF_PORT}]: " AWG_PORT
+    AWG_PORT=${AWG_PORT:-$DEF_PORT}
+    is_num "$AWG_PORT" && (( AWG_PORT >= 1 && AWG_PORT <= 65535 )) || die "Invalid port."
+    port_in_use "$AWG_PORT" && die "UDP port ${AWG_PORT} is already used by another tunnel on this server (PORT/PORTS in ${CFG_DIR}/*.meta). Pick a different port."
+  else
+    gen_ports
+    AWG_PORT=$(rot_port 0)
+    ok "Port pool : ${PORTS}"
+    ok "Today port: ${AWG_PORT}"
+    ensure_time_sync
+  fi
+  if (( FRESH )); then MTU=$DEFAULT_MTU; S4_MODE=normal
+  else ask_mtu; [[ $USE_S34 -eq 1 ]] && ask_s4; fi
+
+  if (( FRESH )); then rps_ans=n; else read -rp "Enable RPS tuning (spread UDP packet load over all CPU cores)? [Y/n]: " rps_ans; fi
+  [[ "${rps_ans,,}" == "n" ]] || install_rps
+
+  gen_profile
+  SELF_ADDR="$FR_ADDR"; IR_PUB=""
+  write_foreign_cfg "$NIC"
+  ufw_open
+  {
+    echo "ROLE=foreign"; echo "NIC=${NIC}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${IR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+    echo "UFW_PORTS=${UFW_PORTS:-}"
+    echo "TOKEN=$(encode_token)"
+  } > "$META"; chmod 600 "$META"
+  bring_up
+  vnstat_register "$NIC" "$IFACE"
+  install_rotation
+  if (( FRESH )); then touch "$CFG_DIR/$IFACE.auto-request"; fi
+
+  echo
+  if [[ $USE_S34 -eq 1 ]]; then
+    ok "Foreign server configured: ${IFACE} 10.0.${IDX}.0/30 (S3/S4 on, MTU ${MTU})."
+  else
+    ok "Foreign server configured: ${IFACE} 10.0.${IDX}.0/30 (S3/S4 off, MTU ${MTU})."
+  fi
+  if [[ -n "$PORTS" ]]; then
+    warn "Open ALL these UDP ports in your PROVIDER's firewall/security group too: ${PORTS}"
+  fi
+  echo "${YELLOW}${BOLD}Copy this ONE token and paste it on the Iran server (option 1):${RESET}"
+  echo "${CYAN}$(encode_token)${RESET}"
+  echo
+  ;;
+
+1)
+  install_tools; setup_backend; sysctl_tuning
+  NIC=$(main_iface); [[ -n "$NIC" ]] || die "Cannot detect default network interface."
+  echo "Paste the token printed by the FOREIGN server:"
+  read -rsp "> " TOKEN; echo
+  decode_token "$TOKEN"
+
+  # The foreign side already decided about S3/S4. If it uses them we MUST support them.
+  if [[ $S3 -gt 0 || $S4 -gt 0 ]] && [[ $USE_S34 -ne 1 ]]; then
+    die "Token uses S3/S4 but the AmneziaWG installed here does not support them (1.x). Upgrade amneziawg, or re-run option 2 on the foreign server using a version without S3/S4."
+  fi
+
+  # tunnel number comes from the token (subnet must match the foreign side)
+  assign_subnet "$TOKEN_IDX"
+  pick_new_iface "awg${TOKEN_IDX}"
+  (( FRESH )) || ask_label
+
+  # Rotation: compute today's port ourselves (the token's port may be a day old)
+  if [[ -n "$PORTS" ]]; then
+    AWG_PORT=$(rot_port 0)
+    ok "Port rotation enabled. Today's port: ${AWG_PORT} (emergency shift ${ROT_OFFSET})"
+    ensure_time_sync
+  fi
+
+  if [[ ${MTU_FROM_TOKEN:-0} -eq 1 ]]; then
+    ok "MTU taken from token: ${MTU}"
+  else
+    ask_mtu
+  fi
+
+  read -rp "TCP ports to KEEP on this Iran server [${KEEP_TCP_PORTS}]: " kp
+  KEEP_TCP_PORTS=${kp:-$KEEP_TCP_PORTS}
+  ensure_ssh_port_kept
+  validate_port_list "$KEEP_TCP_PORTS" || die "Invalid KEEP_TCP_PORTS '${KEEP_TCP_PORTS}'. Use ports/ranges like 22,80,443,10000:10100 - max 15 entries (a range counts as 2; the detected SSH port is included)."
+  ask_forward_mode
+
+  if (( FRESH )); then rps_ans=n; else read -rp "Enable RPS tuning (spread packet load over all CPU cores)? [Y/n]: " rps_ans; fi
+  [[ "${rps_ans,,}" == "n" ]] || install_rps
+
+  PRIV=$(awg genkey); IR_PUB=$(echo "$PRIV" | awg pubkey)
+  SELF_ADDR="$IR_ADDR"
+  write_iran_cfg "$NIC"
+  {
+    echo "ROLE=iran"; echo "NIC=${NIC}"; echo "PORT=${AWG_PORT}"; echo "MTU=${MTU}"
+    echo "IDX=${IDX}"; echo "PEER_ADDR=${FR_ADDR}"; echo "LABEL=${LABEL}"
+    echo "KEEP_TCP_PORTS=${KEEP_TCP_PORTS}"; echo "FWD_MODE=${FWD_MODE}"; echo "FWD_PORTS=${FWD_PORTS}"
+    echo "PSK=${PSK}"; echo "PORTS=${PORTS}"; echo "ROT_OFFSET=${ROT_OFFSET}"
+  } > "$META"
+  chmod 600 "$META"
+  bring_up
+  vnstat_register "$NIC" "$IFACE"
+  install_watchdog
+  install_rotation
+
+  echo
+  ok "Iran server configured: ${IFACE} 10.0.${IDX}.0/30."
+  echo "${YELLOW}${BOLD}Iran public key -> paste it on the FOREIGN server (option 3):${RESET}"
+  echo "${CYAN}${IR_PUB}${RESET}"
+  echo
+  if (( FRESH )); then np_install "$IFACE"
+  else wait_handshake || true; fi
+  ;;
+
+3)
+  pick_existing_iface
+  [[ "$(meta_get ROLE)" == "foreign" ]] || die "${IFACE} is not a foreign-side tunnel."
+  [[ -f "$CFG" ]] || die "No config at ${CFG}."
+  read -rp "Enter IRAN server public key: " IR_PUB
+  IR_PUB=${IR_PUB// /}
+  [[ -n "$IR_PUB" ]] || die "Key is required."
+  valid_wg_key "$IR_PUB" || die "That is not a valid WireGuard/AmneziaWG public key (44 chars, base64)."
+  apply_iran_peer
+  if [[ -f "$CFG_DIR/$IFACE.auto-request" ]]; then
+    np_install "$IFACE"
+    rc=$?
+    (( rc == 0 )) || exit "$rc"
+    rm -f "$CFG_DIR/$IFACE.auto-request"
+  fi
+  ;;
+
+4)
+  show_all=n
+  if (( $(list_ifaces | wc -l) > 1 )); then
+    read -rp "Show the summary table of ALL tunnels instead of one? [y/N]: " show_all
+  fi
+  if [[ "${show_all,,}" == "y" ]]; then
+    overview
+  else
+    pick_existing_iface
+    diagnostics
+  fi
+  ;;
+
+5)
+  pick_existing_iface
+  UFW_LIST=$(meta_get UFW_PORTS)
+  if [[ -z "$UFW_LIST" && "$(meta_get UFW_OPENED)" == "1" ]]; then
+    UFW_LIST=$(meta_get PORT)   # config written by v4.3
+  fi
+  if grep -qw "$IFACE" "$LB_CONF" 2>/dev/null; then
+    lb_remove; warn "Load balancing removed; enable it again with option 14 if needed."
+  fi
+  remove_rotation     # first, so it cannot re-create the interface
+  remove_watchdog
+  systemctl disable --now "awg-quick@${IFACE}" >/dev/null 2>&1 || true
+  awg-quick down "$IFACE" >/dev/null 2>&1 || true
+  vnstat --remove --force -i "$IFACE" >/dev/null 2>&1 || true
+  if [[ -n "$UFW_LIST" ]] && command -v ufw >/dev/null 2>&1; then
+    for p in ${UFW_LIST//,/ }; do ufw delete allow "${p}/udp" >/dev/null 2>&1; done
+  fi
+  rm -rf "/etc/systemd/system/awg-quick@${IFACE}.service.d"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "$CFG" "$META" "$CFG_DIR/$IFACE.auto-request"
+  if ! ls "${CFG_DIR}"/*.meta >/dev/null 2>&1; then   # last tunnel gone -> shared files too
+    remove_rps
+    rmdir "$CFG_DIR" 2>/dev/null || true
+    rm -f /etc/sysctl.d/99-awg.conf /etc/sysctl.d/99-awg-conntrack.conf \
+       /etc/modules-load.d/amneziawg.conf /etc/modules-load.d/nf_conntrack.conf /etc/modprobe.d/awg-nf_conntrack.conf
+  fi
+  ok "Cleaned up ${IFACE}."
+  ;;
+
+6)
+  pick_existing_iface
+  emergency_switch
+  ;;
+
+7)
+  pick_existing_iface
+  show_info
+  ;;
+
+8)
+  overview
+  ;;
+
+0)
+  exit 0
+  ;;
+
+9)
+  edit_forwarding
+  ;;
+
+10)
+  rps_menu
+  ;;
+
+11)
+  quick_add_iran
+  ;;
+
+12)
+  traffic_stats
+  ;;
+
+13)
+  set_s4
+  ;;
+
+14)
+  lb_menu
+  ;;
+
+15)
+  set_mtu
+  ;;
+*)
+  die "Invalid choice."
+  ;;
+esac
